@@ -142,14 +142,7 @@ public class MSG {
         final String formatted = formatMessage(key, replacements);
         if (formatted == null || formatted.isEmpty()) return;
 
-        if (Bukkit.getServer() == null || Bukkit.isPrimaryThread()) {
-            sender.sendMessage(formatted);
-        } else {
-            AutoPix plugin = AutoPix.getInstance();
-            if (plugin != null && plugin.isEnabled()) {
-                Bukkit.getScheduler().runTask(plugin, () -> sender.sendMessage(formatted));
-            }
-        }
+        FoliaScheduler.runForSender(AutoPix.getInstance(), sender, () -> sender.sendMessage(formatted));
     }
 
     public static void sendActionBar(Player player, String key, String... replacements) {
@@ -166,14 +159,7 @@ public class MSG {
             }
         };
 
-        if (Bukkit.isPrimaryThread()) {
-            action.run();
-        } else {
-            AutoPix plugin = AutoPix.getInstance();
-            if (plugin != null && plugin.isEnabled()) {
-                Bukkit.getScheduler().runTask(plugin, action);
-            }
-        }
+        FoliaScheduler.runForEntityNowOrSchedule(AutoPix.getInstance(), player, action);
     }
 
     @SuppressWarnings("deprecation")
@@ -193,14 +179,7 @@ public class MSG {
             }
         };
 
-        if (Bukkit.isPrimaryThread()) {
-            action.run();
-        } else {
-            AutoPix plugin = AutoPix.getInstance();
-            if (plugin != null && plugin.isEnabled()) {
-                Bukkit.getScheduler().runTask(plugin, action);
-            }
-        }
+        FoliaScheduler.runForEntityNowOrSchedule(AutoPix.getInstance(), player, action);
     }
 
     public static String getMessage(String key) {

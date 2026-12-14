@@ -105,14 +105,7 @@ public final class SoundManager {
             }
         }
 
-        if (Bukkit.isPrimaryThread()) {
-            playOnMainThread(player, spec);
-        } else {
-            AutoPix plugin = AutoPix.getInstance();
-            if (plugin != null && plugin.isEnabled()) {
-                Bukkit.getScheduler().runTask(plugin, () -> playOnMainThread(player, spec));
-            }
-        }
+        FoliaScheduler.runForEntityNowOrSchedule(AutoPix.getInstance(), player, () -> playOnMainThread(player, spec));
     }
 
     private static void playOnMainThread(Player player, SoundSpec spec) {

@@ -27,7 +27,6 @@ import com.zaxxer.hikari.HikariDataSource;
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
-import org.bukkit.scheduler.BukkitRunnable;
 import org.json.simple.JSONArray;
 import org.json.simple.parser.JSONParser;
 
@@ -344,7 +343,7 @@ public class OrderManager {
             return Thread.currentThread() == sim;
         }
         try {
-            return Bukkit.getServer() != null && Bukkit.isPrimaryThread();
+            return FoliaScheduler.isServerTickThread();
         } catch (Throwable ignored) {
             return false;
         }
@@ -1567,52 +1566,50 @@ public class OrderManager {
                 ? order.getPlayerUuid()
                 : getOnlinePlayerUuid(order.getPlayer());
 
-        Runnable task = () -> {
-            Player p = Bukkit.getServer() != null ? Bukkit.getPlayerExact(order.getPlayer()) : null;
-            if ("cancelled".equalsIgnoreCase(newStatus)) {
-                if (p != null && p.isOnline() && ap != null) {
-                    InventoryManager.removeUnpaidMaps(p);
-                    SoundManager.play(p, SoundManager.PAYMENT_CANCELLED);
-                    MSG.sendActionBar(p, "actionbar-cancelado");
-                    InventoryManager.refreshOpenInventory(p);
+        if ("cancelled".equalsIgnoreCase(newStatus)) {
+            if (ap != null && ap.isEnabled() && Bukkit.getServer() != null) {
+                Player p = playerUuid != null ? Bukkit.getPlayer(playerUuid) : Bukkit.getPlayerExact(order.getPlayer());
+                if (p != null && p.isOnline()) {
+                    FoliaScheduler.runForEntity(ap, p, () -> {
+                        if (!p.isOnline()) return;
+                        InventoryManager.removeUnpaidMaps(p);
+                        SoundManager.play(p, SoundManager.PAYMENT_CANCELLED);
+                        MSG.sendActionBar(p, "actionbar-cancelado");
+                        InventoryManager.refreshOpenInventory(p);
+                    });
                 }
-                AutoPixEventDispatcher.dispatch(new PaymentCancelledEvent(
-                        order.getId(), order.getPlayer(), playerUuid,
-                        order.getProduct(), order.getPrice(), pd.getPaymentId(),
-                        newStatus, "external"));
-            } else if ("rejected".equalsIgnoreCase(newStatus)
-                    || "amount_mismatch".equalsIgnoreCase(newStatus)
-                    || "currency_mismatch".equalsIgnoreCase(newStatus)
-                    || "reference_mismatch".equalsIgnoreCase(newStatus)) {
-                if (p != null && p.isOnline() && ap != null) {
-                    InventoryManager.removeUnpaidMaps(p);
-                    SoundManager.play(p, SoundManager.PAYMENT_REJECTED);
-                    MSG.sendTitle(p, "titulo-rejeitado", "subtitulo-rejeitado", 10, 60, 20,
-                            "{id}", Integer.toString(order.getId()),
-                            "{produto}", order.getProduct(),
-                            "{status}", newStatus);
-                    MSG.sendMessage(p, "pagamento-rejeitado-chat",
-                            "{id}", Integer.toString(order.getId()),
-                            "{produto}", order.getProduct(),
-                            "{status}", newStatus);
-                    InventoryManager.refreshOpenInventory(p);
-                }
-                AutoPixEventDispatcher.dispatch(new PaymentRejectedEvent(
-                        order.getId(), order.getPlayer(), playerUuid,
-                        order.getProduct(), order.getPrice(), paidAmount,
-                        pd.getPaymentId(), newStatus, newStatus));
             }
-        };
-
-        if (ap != null && ap.isEnabled() && Bukkit.getServer() != null) {
-            new BukkitRunnable() {
-                @Override
-                public void run() {
-                    task.run();
+            AutoPixEventDispatcher.dispatch(new PaymentCancelledEvent(
+                    order.getId(), order.getPlayer(), playerUuid,
+                    order.getProduct(), order.getPrice(), pd.getPaymentId(),
+                    newStatus, "external"));
+        } else if ("rejected".equalsIgnoreCase(newStatus)
+                || "amount_mismatch".equalsIgnoreCase(newStatus)
+                || "currency_mismatch".equalsIgnoreCase(newStatus)
+                || "reference_mismatch".equalsIgnoreCase(newStatus)) {
+            if (ap != null && ap.isEnabled() && Bukkit.getServer() != null) {
+                Player p = playerUuid != null ? Bukkit.getPlayer(playerUuid) : Bukkit.getPlayerExact(order.getPlayer());
+                if (p != null && p.isOnline()) {
+                    FoliaScheduler.runForEntity(ap, p, () -> {
+                        if (!p.isOnline()) return;
+                        InventoryManager.removeUnpaidMaps(p);
+                        SoundManager.play(p, SoundManager.PAYMENT_REJECTED);
+                        MSG.sendTitle(p, "titulo-rejeitado", "subtitulo-rejeitado", 10, 60, 20,
+                                "{id}", Integer.toString(order.getId()),
+                                "{produto}", order.getProduct(),
+                                "{status}", newStatus);
+                        MSG.sendMessage(p, "pagamento-rejeitado-chat",
+                                "{id}", Integer.toString(order.getId()),
+                                "{produto}", order.getProduct(),
+                                "{status}", newStatus);
+                        InventoryManager.refreshOpenInventory(p);
+                    });
                 }
-            }.runTask(ap);
-        } else {
-            task.run();
+            }
+            AutoPixEventDispatcher.dispatch(new PaymentRejectedEvent(
+                    order.getId(), order.getPlayer(), playerUuid,
+                    order.getProduct(), order.getPrice(), paidAmount,
+                    pd.getPaymentId(), newStatus, newStatus));
         }
     }
 
@@ -1689,17 +1686,19 @@ public class OrderManager {
                                 Math.max(0L, uiNow.toEpochMilli() - order.getCreated().getTime()));
                         remainingMinutes = Math.max(1L, maxMinutes - elapsedMinutes);
                     }
-                    Bukkit.getScheduler().runTask(ap, () -> {
-                        Player p = Bukkit.getPlayer(playerUuid);
-                        if (p != null && p.isOnline()) {
-                            if (InventoryManager.findPaymentMapSlot(p) >= 0) {
-                                MSG.sendActionBar(p, "actionbar-pendente",
-                                        "{produto}", order.getProduct(),
-                                        "{tempo}", Long.toString(remainingMinutes));
+                    Player onlinePlayer = Bukkit.getPlayer(playerUuid);
+                    if (onlinePlayer != null && onlinePlayer.isOnline()) {
+                        FoliaScheduler.runForEntity(ap, onlinePlayer, () -> {
+                            if (onlinePlayer.isOnline()) {
+                                if (InventoryManager.findPaymentMapSlot(onlinePlayer) >= 0) {
+                                    MSG.sendActionBar(onlinePlayer, "actionbar-pendente",
+                                            "{produto}", order.getProduct(),
+                                            "{tempo}", Long.toString(remainingMinutes));
+                                }
+                                InventoryManager.refreshOpenInventory(onlinePlayer);
                             }
-                            InventoryManager.refreshOpenInventory(p);
-                        }
-                    });
+                        });
+                    }
                 }
             }
         }
@@ -1760,12 +1759,14 @@ public class OrderManager {
                     updateOrderStatusIfUnpaid(order.getId(), OrderStatus.EXPIRED);
                 }
                 if (ap != null && ap.isEnabled() && Bukkit.getServer() != null && playerUuid != null) {
-                    Bukkit.getScheduler().runTask(ap, () -> {
-                        Player p = Bukkit.getPlayer(playerUuid);
-                        if (p != null && p.isOnline()) {
-                            InventoryManager.removeUnpaidMaps(p);
-                        }
-                    });
+                    Player onlinePlayer = Bukkit.getPlayer(playerUuid);
+                    if (onlinePlayer != null && onlinePlayer.isOnline()) {
+                        FoliaScheduler.runForEntity(ap, onlinePlayer, () -> {
+                            if (onlinePlayer.isOnline()) {
+                                InventoryManager.removeUnpaidMaps(onlinePlayer);
+                            }
+                        });
+                    }
                 }
                 continue;
             }
@@ -1850,10 +1851,11 @@ public class OrderManager {
     private static void dispatchExpirationFeedback(AutoPix ap, Order order, UUID playerUuid,
                                                    String paymentId, int maxMinutes) {
         double eventAmount = order.getTotal() != null ? order.getTotal().doubleValue() : order.getPrice();
-        Runnable feedback = () -> {
-            if (ap != null && Bukkit.getServer() != null) {
-                Player p = playerUuid != null ? Bukkit.getPlayer(playerUuid) : Bukkit.getPlayerExact(order.getPlayer());
-                if (p != null && p.isOnline()) {
+        if (ap != null && ap.isEnabled() && Bukkit.getServer() != null) {
+            Player p = playerUuid != null ? Bukkit.getPlayer(playerUuid) : Bukkit.getPlayerExact(order.getPlayer());
+            if (p != null && p.isOnline()) {
+                FoliaScheduler.runForEntity(ap, p, () -> {
+                    if (!p.isOnline()) return;
                     InventoryManager.removeUnpaidMaps(p);
                     SoundManager.play(p, SoundManager.ORDER_EXPIRED);
                     MSG.sendTitle(p, "titulo-expirado", "subtitulo-expirado", 10, 60, 20,
@@ -1866,20 +1868,14 @@ public class OrderManager {
                             "{produto}", order.getProduct(),
                             "{tempo}", Integer.toString(maxMinutes));
                     InventoryManager.refreshOpenInventory(p);
-                }
+                });
             }
-
-            AutoPixEventDispatcher.dispatch(new PaymentCancelledEvent(
-                    order.getId(), order.getPlayer(), playerUuid,
-                    order.getProduct(), eventAmount, paymentId,
-                    "cancelled", "expired"));
-        };
-
-        if (ap != null && ap.isEnabled() && Bukkit.getServer() != null) {
-            Bukkit.getScheduler().runTask(ap, feedback);
-        } else if (Bukkit.getServer() == null) {
-            feedback.run();
         }
+
+        AutoPixEventDispatcher.dispatch(new PaymentCancelledEvent(
+                order.getId(), order.getPlayer(), playerUuid,
+                order.getProduct(), eventAmount, paymentId,
+                "cancelled", "expired"));
     }
 
     private static Order getLastOrderByCaseInsensitivePlayer(String lowerPlayerName) {
@@ -1933,7 +1929,7 @@ public class OrderManager {
             return;
         }
         int topLimit = Math.max(1, Math.min(100, ap.getConfig().getInt("top-doadores", 5)));
-        Bukkit.getScheduler().runTaskAsynchronously(ap, () -> refreshStatsCacheNow(topLimit));
+        FoliaScheduler.runAsync(ap, () -> refreshStatsCacheNow(topLimit));
     }
 
     public static void refreshStatsCacheNow(int topLimit) {

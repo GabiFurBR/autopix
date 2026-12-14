@@ -42,6 +42,7 @@ import org.json.simple.JSONObject;
 import org.json.simple.parser.JSONParser;
 
 import io.github.warleysr.autopix.AutoPix;
+import io.github.warleysr.autopix.FoliaScheduler;
 import io.github.warleysr.autopix.MSG;
 import io.github.warleysr.autopix.OrderManager;
 import io.github.warleysr.autopix.SoundManager;
@@ -276,7 +277,7 @@ public class InventoryManager {
         if (plugin == null) return;
 
         SoundManager.play(p, SoundManager.OPEN_MENU);
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        FoliaScheduler.runAsync(plugin, () -> {
             List<Order> orders = OrderManager.getOrders(p.getName(), 27);
             Map<Integer, PixData> pixDataMap = new HashMap<>();
             for (Order ord : orders) {
@@ -286,7 +287,7 @@ public class InventoryManager {
                 }
             }
 
-            Bukkit.getScheduler().runTask(plugin, () -> {
+            FoliaScheduler.runForEntity(plugin, p, () -> {
                 if (!p.isOnline()) return;
                 AutoPixInventoryHolder holder = new AutoPixInventoryHolder(
                         AutoPixInventoryHolder.MenuType.HISTORY, "historico", p.getName());
@@ -311,7 +312,7 @@ public class InventoryManager {
         if (apHolder.getMenuType() == AutoPixInventoryHolder.MenuType.HISTORY) {
             AutoPix plugin = AutoPix.getInstance();
             if (plugin == null || !plugin.isEnabled()) return;
-            Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            FoliaScheduler.runAsync(plugin, () -> {
                 List<Order> orders = OrderManager.getOrders(p.getName(), 27);
                 Map<Integer, PixData> pixDataMap = new HashMap<>();
                 for (Order ord : orders) {
@@ -320,7 +321,7 @@ public class InventoryManager {
                         pixDataMap.put(ord.getId(), pd);
                     }
                 }
-                Bukkit.getScheduler().runTask(plugin, () -> {
+                FoliaScheduler.runForEntity(plugin, p, () -> {
                     if (!p.isOnline()) return;
                     Inventory currentTop = p.getOpenInventory().getTopInventory();
                     if (currentTop != null && currentTop.getHolder() == apHolder) {
@@ -805,14 +806,7 @@ public class InventoryManager {
                 }
             }
         };
-        if (Bukkit.getServer() == null || Bukkit.isPrimaryThread()) {
-            task.run();
-        } else {
-            AutoPix plugin = AutoPix.getInstance();
-            if (plugin != null && plugin.isEnabled()) {
-                Bukkit.getScheduler().runTask(plugin, task);
-            }
-        }
+        FoliaScheduler.runForEntityNowOrSchedule(AutoPix.getInstance(), p, task);
     }
 
     public static int findPaymentMapSlot(Player p) {
@@ -877,10 +871,10 @@ public class InventoryManager {
                         Collections.emptyList(), Collections.emptyList());
         if (op == null) return;
 
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        FoliaScheduler.runAsync(plugin, () -> {
             try {
                 BufferedImage qr = ImageCreator.generateQR(pd.getQrCode());
-                Bukkit.getScheduler().runTask(plugin, () -> {
+                FoliaScheduler.runForEntity(plugin, p, () -> {
                     if (!p.isOnline()) return;
                     ItemStack map = ImageCreator.generateMap(qr, p, op);
                     if (deliverPaymentMapSafely(p, map)) {

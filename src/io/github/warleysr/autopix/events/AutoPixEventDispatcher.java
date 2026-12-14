@@ -8,6 +8,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.event.Event;
 
 import io.github.warleysr.autopix.AutoPix;
+import io.github.warleysr.autopix.FoliaScheduler;
 
 public final class AutoPixEventDispatcher {
 
@@ -30,14 +31,14 @@ public final class AutoPixEventDispatcher {
             return;
         }
 
-        if (Bukkit.isPrimaryThread()) {
+        if (FoliaScheduler.isServerTickThread()) {
             Bukkit.getPluginManager().callEvent(event);
             return;
         }
 
         AutoPix plugin = AutoPix.getInstance();
         if (plugin != null && plugin.isEnabled()) {
-            Bukkit.getScheduler().runTask(plugin, () -> Bukkit.getPluginManager().callEvent(event));
+            FoliaScheduler.runGlobal(plugin, () -> Bukkit.getPluginManager().callEvent(event));
         }
     }
 

@@ -23,6 +23,7 @@ import org.bukkit.OfflinePlayer;
 import org.bukkit.entity.Player;
 
 import io.github.warleysr.autopix.AutoPix;
+import io.github.warleysr.autopix.FoliaScheduler;
 import io.github.warleysr.autopix.MSG;
 import io.github.warleysr.autopix.OrderManager;
 import io.github.warleysr.autopix.SoundManager;
@@ -98,7 +99,7 @@ public final class AutoPixAPI {
     }
 
     private static void requireMainThread() {
-        if (Bukkit.getServer() != null && !Bukkit.isPrimaryThread()) {
+        if (Bukkit.getServer() != null && !FoliaScheduler.isServerTickThread()) {
             throw new IllegalStateException("AutoPixAPI deve ser chamada pela thread principal do servidor.");
         }
     }
@@ -115,8 +116,8 @@ public final class AutoPixAPI {
     }
 
     private static <T> void completeOnMainThread(AutoPix plugin, CompletableFuture<T> future, T value) {
-        if (plugin != null && plugin.isEnabled() && Bukkit.getServer() != null && !Bukkit.isPrimaryThread()) {
-            Bukkit.getScheduler().runTask(plugin, () -> future.complete(value));
+        if (plugin != null && plugin.isEnabled() && Bukkit.getServer() != null && !FoliaScheduler.isServerTickThread()) {
+            FoliaScheduler.runGlobal(plugin, () -> future.complete(value));
         } else {
             future.complete(value);
         }
@@ -124,7 +125,7 @@ public final class AutoPixAPI {
 
     private static void runAsyncOrNow(AutoPix plugin, Runnable task) {
         if (plugin != null && plugin.isEnabled() && Bukkit.getServer() != null) {
-            Bukkit.getScheduler().runTaskAsynchronously(plugin, task);
+            FoliaScheduler.runAsync(plugin, task);
         } else {
             task.run();
         }
@@ -371,6 +372,18 @@ public final class AutoPixAPI {
                 final String finalPlayerName = playerName;
                 final boolean clearPlayerCart = !isCustomDonation;
 
+                final BufferedImage preRenderedQr;
+                if (Bukkit.getServer() != null && request.isGiveMap() && finalQr != null && !finalQr.isEmpty()) {
+                    BufferedImage tmpQr = null;
+                    try {
+                        tmpQr = ImageCreator.generateQR(finalQr);
+                    } catch (Exception ignored) {
+                    }
+                    preRenderedQr = tmpQr;
+                } else {
+                    preRenderedQr = null;
+                }
+
                 Runnable postCreateMainThread = () -> {
                     AutoPixEventDispatcher.dispatch(new OrderCreatedEvent(
                             finalOrder.getId(), finalPlayerName, playerUuid, summary, finalTotalFloat,
@@ -381,31 +394,32 @@ public final class AutoPixAPI {
                         CartManager.clearCart(playerUuid);
                     }
 
-                    if (Bukkit.getServer() != null && plugin != null && plugin.isEnabled()) {
+                    if (Bukkit.getServer() != null && plugin != null && plugin.isEnabled() && preRenderedQr != null) {
                         Player onlineP = Bukkit.getPlayer(playerUuid);
-                        if (onlineP != null && onlineP.isOnline() && request.isGiveMap()) {
-                            try {
-                                BufferedImage qrImage = ImageCreator.generateQR(finalQr);
-                                if (qrImage != null) {
+                        if (onlineP != null && onlineP.isOnline()) {
+                            FoliaScheduler.runForEntityNowOrSchedule(plugin, onlineP, () -> {
+                                if (!onlineP.isOnline()) return;
+                                try {
                                     OrderProduct mapProduct = new OrderProduct(summary, total, null,
                                             Collections.emptyList(), Collections.emptyList());
-                                    org.bukkit.inventory.ItemStack map = ImageCreator.generateMap(qrImage, onlineP, mapProduct);
+                                    org.bukkit.inventory.ItemStack map = ImageCreator.generateMap(preRenderedQr, onlineP, mapProduct);
                                     if (!InventoryManager.deliverPaymentMapSafely(onlineP, map)) {
                                         MSG.sendMessage(onlineP, "mao-vazia");
                                     }
                                     SoundManager.play(onlineP, SoundManager.GENERATE_QR);
+                                } catch (Exception ignored) {
                                 }
-                            } catch (Exception ignored) {}
+                            });
                         }
                     }
 
                     future.complete(OrderCreationResult.success(finalOrder, payment));
                 };
 
-                if (Bukkit.getServer() == null || Bukkit.isPrimaryThread()) {
+                if (Bukkit.getServer() == null || FoliaScheduler.isServerTickThread()) {
                     postCreateMainThread.run();
                 } else if (plugin != null && plugin.isEnabled()) {
-                    Bukkit.getScheduler().runTask(plugin, postCreateMainThread);
+                    FoliaScheduler.runGlobal(plugin, postCreateMainThread);
                 } else {
                     future.complete(OrderCreationResult.success(finalOrder, payment));
                 }
@@ -1127,7 +1141,7 @@ public final class AutoPixAPI {
         MSG.sendMessage(player, "criando-mapa");
         MSG.sendActionBar(player, "actionbar-gerando", "{produto}", summary);
 
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        FoliaScheduler.runAsync(plugin, () -> {
             PixData pixData = null;
             boolean orderPersisted = false;
             boolean releaseLockNow = true;
@@ -1146,9 +1160,9 @@ public final class AutoPixAPI {
                     final BufferedImage reuseImg = (generateMap && reuseQr != null && !reuseQr.isEmpty())
                             ? ImageCreator.generateQR(reuseQr)
                             : null;
-                    Bukkit.getScheduler().runTask(plugin, () -> {
+                    CartManager.clear(player);
+                    FoliaScheduler.runForEntity(plugin, player, () -> {
                         try {
-                            CartManager.clear(player);
                             if (reuseImg != null && player.isOnline()) {
                                 OrderProduct mapProduct = new OrderProduct(summary, existingByKey.getTotal(), null,
                                         Collections.emptyList(), Collections.emptyList());
@@ -1161,7 +1175,7 @@ public final class AutoPixAPI {
                         } finally {
                             OrderManager.releaseCreateLock(playerName);
                         }
-                    });
+                    }, () -> OrderManager.releaseCreateLock(playerName));
                     releaseLockNow = false;
                     return;
                 }
@@ -1243,7 +1257,7 @@ public final class AutoPixAPI {
                 Order createdOrder = order;
                 PixData createdPixData = pixData;
 
-                Bukkit.getScheduler().runTask(plugin, () -> {
+                FoliaScheduler.runGlobal(plugin, () -> {
                     try {
                         AutoPixEventDispatcher.dispatch(new OrderCreatedEvent(
                                 createdOrder.getId(), playerName, playerUuid, summary, total.doubleValue(),
@@ -1259,18 +1273,26 @@ public final class AutoPixAPI {
                         }
 
                         if (generateMap && qrImage != null && player.isOnline()) {
-                            OrderProduct mapProduct = new OrderProduct(summary, total, null,
-                                    Collections.emptyList(), Collections.emptyList());
-                            org.bukkit.inventory.ItemStack map =
-                                    ImageCreator.generateMap(qrImage, player, mapProduct);
-                            if (!InventoryManager.deliverPaymentMapSafely(player, map)) {
-                                MSG.sendMessage(player, "mao-vazia");
-                            }
-                            SoundManager.play(player, SoundManager.GENERATE_QR);
-                            MSG.sendTitle(player, "titulo-qr", "subtitulo-qr", 10, 70, 20,
-                                    "{produto}", summary, "{tempo}", Integer.toString(maxMinutes));
-                            MSG.sendActionBar(player, "actionbar-pendente",
-                                    "{produto}", summary, "{tempo}", Integer.toString(maxMinutes));
+                            FoliaScheduler.runForEntity(plugin, player, () -> {
+                                if (!player.isOnline()) return;
+                                try {
+                                    OrderProduct mapProduct = new OrderProduct(summary, total, null,
+                                            Collections.emptyList(), Collections.emptyList());
+                                    org.bukkit.inventory.ItemStack map =
+                                            ImageCreator.generateMap(qrImage, player, mapProduct);
+                                    if (!InventoryManager.deliverPaymentMapSafely(player, map)) {
+                                        MSG.sendMessage(player, "mao-vazia");
+                                    }
+                                    SoundManager.play(player, SoundManager.GENERATE_QR);
+                                    MSG.sendTitle(player, "titulo-qr", "subtitulo-qr", 10, 70, 20,
+                                            "{produto}", summary, "{tempo}", Integer.toString(maxMinutes));
+                                    MSG.sendActionBar(player, "actionbar-pendente",
+                                            "{produto}", summary, "{tempo}", Integer.toString(maxMinutes));
+                                } catch (Exception deliveryException) {
+                                    plugin.getLogger().severe("Pedido #" + createdOrder.getId()
+                                            + " foi salvo, mas a exibicao local do QR falhou: " + deliveryException.getMessage());
+                                }
+                            });
                         }
 
                     } catch (Exception deliveryException) {
@@ -1306,7 +1328,7 @@ public final class AutoPixAPI {
     private static void fireCheckoutFailed(String playerName, UUID playerUuid, String reason) {
         AutoPix plugin = AutoPix.getInstance();
         if (plugin == null || !plugin.isEnabled()) return;
-        Bukkit.getScheduler().runTask(plugin, () -> {
+        FoliaScheduler.runGlobal(plugin, () -> {
             TimeManager.resetDelay(playerName, "create");
             AutoPixEventDispatcher.dispatch(new CheckoutFailedEvent(playerName, playerUuid, reason));
         });

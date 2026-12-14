@@ -86,7 +86,7 @@ public class AutoPixExpansion extends PlaceholderExpansion {
         if (plugin != null && plugin.getDescription() != null) {
             return plugin.getDescription().getVersion();
         }
-        return "1.1.0";
+        return "1.0";
     }
 
     @Override

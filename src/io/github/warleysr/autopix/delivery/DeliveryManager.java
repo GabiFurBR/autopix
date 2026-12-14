@@ -24,9 +24,9 @@ import javax.imageio.ImageIO;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.scheduler.BukkitRunnable;
 
 import io.github.warleysr.autopix.AutoPix;
+import io.github.warleysr.autopix.FoliaScheduler;
 import io.github.warleysr.autopix.MSG;
 import io.github.warleysr.autopix.OrderManager;
 import io.github.warleysr.autopix.SoundManager;
@@ -74,7 +74,7 @@ public final class DeliveryManager {
                 return;
             }
             if (ap != null && Bukkit.getServer() != null) {
-                Bukkit.getScheduler().runTaskAsynchronously(ap, task);
+                FoliaScheduler.runAsync(ap, task);
             } else {
                 task.run();
             }
@@ -87,10 +87,10 @@ public final class DeliveryManager {
             if (ap != null && !ap.isEnabled()) {
                 return;
             }
-            if (Bukkit.getServer() == null || Bukkit.isPrimaryThread()) {
+            if (Bukkit.getServer() == null || FoliaScheduler.isGlobalTickThread()) {
                 task.run();
             } else if (ap != null) {
-                Bukkit.getScheduler().runTask(ap, task);
+                FoliaScheduler.runGlobal(ap, task);
             }
         };
     }
@@ -443,7 +443,7 @@ public final class DeliveryManager {
                                                                   String claimToken, String deliveryType) {
         AutoPix plugin = AutoPix.getInstance();
         if (plugin != null && plugin.isEnabled() && Bukkit.getServer() != null) {
-            Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, () -> {
+            FoliaScheduler.runAsyncDelayedTicks(plugin, () -> {
                 if (isAwaitingConfirmationWithToken(orderId, itemIndex, claimToken)) {
                     boolean retryable = "skript".equalsIgnoreCase(deliveryType);
                     failCustomDelivery(orderId, itemIndex, claimToken,
@@ -872,7 +872,7 @@ public final class DeliveryManager {
         };
 
         if (ap != null && ap.isEnabled() && Bukkit.getServer() != null) {
-            Bukkit.getScheduler().runTaskAsynchronously(ap, task);
+            FoliaScheduler.runAsync(ap, task);
         } else {
             task.run();
         }
@@ -914,7 +914,7 @@ public final class DeliveryManager {
         };
 
         if (ap != null && ap.isEnabled() && Bukkit.getServer() != null) {
-            Bukkit.getScheduler().runTaskAsynchronously(ap, task);
+            FoliaScheduler.runAsync(ap, task);
         } else {
             task.run();
         }
@@ -1332,43 +1332,43 @@ public final class DeliveryManager {
 
     private static void showSuccessFeedback(AutoPix ap, Player p, Order order) {
         if (p == null || !p.isOnline()) return;
-        try {
-            int mapSlot = InventoryManager.findPaymentMapSlot(p);
-            if (mapSlot >= 0) {
-                try (InputStream successStream = ap.getResource("success.png")) {
-                    if (successStream != null) {
-                        BufferedImage gif = ImageIO.read(successStream);
-                        ItemStack successMap = ImageCreator.generateMap(gif, p, null);
-                        p.getInventory().setItem(mapSlot, successMap);
+        FoliaScheduler.runForEntityNowOrSchedule(ap, p, () -> {
+            if (!p.isOnline()) return;
+            try {
+                int mapSlot = InventoryManager.findPaymentMapSlot(p);
+                if (mapSlot >= 0) {
+                    try (InputStream successStream = ap.getResource("success.png")) {
+                        if (successStream != null) {
+                            BufferedImage gif = ImageIO.read(successStream);
+                            ItemStack successMap = ImageCreator.generateMap(gif, p, null);
+                            p.getInventory().setItem(mapSlot, successMap);
+                        }
                     }
-                }
-                new BukkitRunnable() {
-                    @Override
-                    public void run() {
+                    FoliaScheduler.runForEntityDelayedTicks(ap, p, () -> {
                         if (p.isOnline()) InventoryManager.removeUnpaidMaps(p);
-                    }
-                }.runTaskLater(ap, 100L);
-            } else {
-                InventoryManager.removeUnpaidMaps(p);
+                    }, 100L);
+                } else {
+                    InventoryManager.removeUnpaidMaps(p);
+                }
+            } catch (Exception ex) {
+                ap.getLogger().warning("Nao foi possivel atualizar mapa de sucesso para " + p.getName() + ": "
+                        + OrderManager.redactSensitive(ex.getMessage()));
             }
-        } catch (Exception ex) {
-            ap.getLogger().warning("Nao foi possivel atualizar mapa de sucesso para " + p.getName() + ": "
-                    + OrderManager.redactSensitive(ex.getMessage()));
-        }
 
-        BigDecimal totalDec = order.getTotal() != null ? order.getTotal() : BigDecimal.ZERO;
-        String formattedPrice = String.format(Locale.ROOT, "%.2f", totalDec).replace('.', ',');
-        SoundManager.play(p, SoundManager.PAYMENT_APPROVED);
-        MSG.sendTitle(p, "titulo-aprovado", "subtitulo-aprovado", 10, 70, 20,
-                "{produto}", order.getProduct(),
-                "{preco}", formattedPrice,
-                "{id}", Integer.toString(order.getId()));
-        MSG.sendActionBar(p, "actionbar-aprovado",
-                "{produto}", order.getProduct(), "{preco}", formattedPrice);
-        MSG.sendMessage(p, "pagamento-aprovado-chat",
-                "{produto}", order.getProduct(),
-                "{preco}", formattedPrice,
-                "{id}", Integer.toString(order.getId()));
-        InventoryManager.refreshOpenInventory(p);
+            BigDecimal totalDec = order.getTotal() != null ? order.getTotal() : BigDecimal.ZERO;
+            String formattedPrice = String.format(Locale.ROOT, "%.2f", totalDec).replace('.', ',');
+            SoundManager.play(p, SoundManager.PAYMENT_APPROVED);
+            MSG.sendTitle(p, "titulo-aprovado", "subtitulo-aprovado", 10, 70, 20,
+                    "{produto}", order.getProduct(),
+                    "{preco}", formattedPrice,
+                    "{id}", Integer.toString(order.getId()));
+            MSG.sendActionBar(p, "actionbar-aprovado",
+                    "{produto}", order.getProduct(), "{preco}", formattedPrice);
+            MSG.sendMessage(p, "pagamento-aprovado-chat",
+                    "{produto}", order.getProduct(),
+                    "{preco}", formattedPrice,
+                    "{id}", Integer.toString(order.getId()));
+            InventoryManager.refreshOpenInventory(p);
+        });
     }
 }

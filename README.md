@@ -32,7 +32,7 @@ Ele preserva o fluxo clássico de pagamentos via PIX e Mercado Pago do AutoPix o
 | :--- | :--- | :--- |
 | **Bytecode de Compilação** | Java 21 (`--release 21`) | Compilado contra `io.papermc.paper:paper-api:1.21.4-R0.1-SNAPSHOT` (`api-version: '1.21'`). |
 | **JVM em Runtime** | **Java 21 – Java 25+** | Testado com Java 21 e Java 25 (com `--release 21`). |
-| **Servidores Suportados** | **Paper / Purpur 1.21.x – 26.3** | Utiliza `Registry.SOUNDS`, `PlayerProfile`/`PlayerTextures`, Kyori Adventure e `PersistentDataContainer`. |
+| **Servidores Suportados** | **Paper / Purpur / Folia 1.21.4 – 26.3** | `folia-supported: true`; utiliza `FoliaScheduler` (`AsyncScheduler`, `GlobalRegionScheduler`, `EntityScheduler`), `Registry.SOUNDS`, `PlayerProfile`/`PlayerTextures`, Kyori Adventure e `PersistentDataContainer`. |
 | **Servidores NÃO Suportados** | **Paper / Spigot 1.20.x e anteriores** | **Explicitamente incompatível**: `api-version: '1.21'` e uso de `Registry.SOUNDS` impedem o carregamento em versões 1.20.x ou anteriores. |
 | **Dependências Opcionais** | `PlaceholderAPI`, `Skript`, `skript-reflect`, `skript-gui`, `DiscordSRV` | Declaradas em `softdepend` no `plugin.yml`; nenhuma é obrigatória em tempo de compilação ou execução. |
 
@@ -60,10 +60,10 @@ mvn --batch-mode clean verify
 O artefato final (com dependências sombreadas e relocadas em `io.github.gabifurbr.betterautopix.libs.*`) é gerado em:
 
 ```text
-target/betterautopix-1.1.0-SNAPSHOT.jar
+target/betterautopix-1.0.jar
 ```
 
-Copie o JAR para a pasta `plugins/` do servidor Paper/Purpur (1.21.4+), inicie o servidor para gerar os arquivos padrão (`config.yml`, `catalog.yml`, `mensagens.yml`) e configure suas credenciais antes de colocar em produção.
+Copie o JAR para a pasta `plugins/` do servidor Paper/Purpur/Folia (1.21.4+), inicie o servidor para gerar os arquivos padrão (`config.yml`, `catalog.yml`, `mensagens.yml`) e configure suas credenciais antes de colocar em produção.
 
 ---
 
@@ -341,7 +341,7 @@ Consulte os guias detalhados:
 - [`docs/TECHNICAL-ARCHITECTURE.md`](docs/TECHNICAL-ARCHITECTURE.md) — Mapa de pacotes, fluxo completo de 10 etapas, máquina de estados de pedidos/pagamentos, protocolo Mercado Pago/webhook, persistência/dialetos/migrações V1–V6, modelo de thread-safety e checklist manual de homologação.
 - [`docs/SKRIPT-CART-API.md`](docs/SKRIPT-CART-API.md) — API pública (`AutoPixAPI`), carrinho nativo e integração Skript.
 - [`docs/INTEGRATION-ROADMAP.md`](docs/INTEGRATION-ROADMAP.md) — Integrações suportadas (Skript, PlaceholderAPI, Discord, plugins de recompensa).
-- [`CHANGELOG.md`](CHANGELOG.md) — Histórico de alterações da versão `1.1.0-SNAPSHOT`.
+- [`CHANGELOG.md`](CHANGELOG.md) — Histórico de alterações da versão `1.0`.
 
 ---
 

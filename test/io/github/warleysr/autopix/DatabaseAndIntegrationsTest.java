@@ -1,5 +1,6 @@
 package io.github.warleysr.autopix;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -245,7 +246,7 @@ class DatabaseAndIntegrationsTest {
         AutoPixExpansion expansion = new AutoPixExpansion();
         assertEquals("autopix", expansion.getIdentifier());
         assertEquals("NeoLabs", expansion.getAuthor());
-        assertEquals("1.1.0", expansion.getVersion());
+        assertEquals("1.0", expansion.getVersion());
 
         AutoPixExpansion.updateGlobalStatsCache(new BigDecimal("199.99"), 7, 3);
         AutoPixExpansion.updateTopDonorsCache(List.of(
@@ -407,6 +408,32 @@ class DatabaseAndIntegrationsTest {
             String src = Files.readString(file, StandardCharsets.UTF_8);
             assertFalse(src.contains("[AutoPix]"), "Branding legado '[AutoPix]' encontrado em " + file);
             assertFalse(src.contains("1.1.0-neon"), "Branding legado '1.1.0-neon' encontrado em " + file);
+            assertFalse(src.contains("Bukkit.getScheduler()"),
+                    "Chamada legada 'Bukkit.getScheduler()' incompatível com Folia encontrada em " + file);
+            assertFalse(src.contains("org.bukkit.scheduler.BukkitRunnable"),
+                    "Uso legado de 'BukkitRunnable' incompatível com Folia encontrado em " + file);
+            assertFalse(src.contains("org.bukkit.scheduler.BukkitTask"),
+                    "Uso legado de 'BukkitTask' incompatível com Folia encontrado em " + file);
         }
+
+        // Release 1.0 + Folia metadata verification
+        String pluginYml = Files.readString(Paths.get("plugin.yml"), StandardCharsets.UTF_8);
+        assertTrue(pluginYml.contains("version: 1.0"), "plugin.yml deve declarar version: 1.0");
+        assertFalse(pluginYml.contains("SNAPSHOT"), "plugin.yml nao deve conter SNAPSHOT");
+        assertTrue(pluginYml.contains("folia-supported: true"), "plugin.yml deve declarar folia-supported: true");
+
+        String pomXml = Files.readString(Paths.get("pom.xml"), StandardCharsets.UTF_8);
+        assertTrue(pomXml.contains("<version>1.0</version>"), "pom.xml deve declarar <version>1.0</version>");
+
+        // Headless FoliaScheduler safety verification
+        assertFalse(FoliaScheduler.isServerTickThread());
+        assertFalse(FoliaScheduler.isGlobalTickThread());
+        java.util.concurrent.atomic.AtomicInteger ran = new java.util.concurrent.atomic.AtomicInteger(0);
+        FoliaScheduler.runAsync(null, ran::incrementAndGet);
+        FoliaScheduler.runGlobal(null, ran::incrementAndGet);
+        FoliaScheduler.runForEntity(null, TestPluginSupport.createOnlinePlayerProxy(uuid, "FoliaTester"),
+                ran::incrementAndGet);
+        assertEquals(3, ran.get());
+        assertDoesNotThrow(() -> FoliaScheduler.cancelAll(null));
     }
 }

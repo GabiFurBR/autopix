@@ -15,9 +15,9 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
-import org.bukkit.scheduler.BukkitRunnable;
 
 import io.github.warleysr.autopix.AutoPix;
+import io.github.warleysr.autopix.FoliaScheduler;
 import io.github.warleysr.autopix.MSG;
 import io.github.warleysr.autopix.OrderManager;
 import io.github.warleysr.autopix.SoundManager;
@@ -141,7 +141,7 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
                     return false;
                 }
                 MSG.sendMessage(player, "validando");
-                Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                FoliaScheduler.runAsync(plugin, () -> {
                     MPValidator.validateTransaction(plugin, pixId, player);
                 });
                 return true;
@@ -158,54 +158,51 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
                 if (!TimeManager.canExecute(plugin, p, "cancel")) {
                     return false;
                 }
-                new BukkitRunnable() {
-                    @Override
-                    public void run() {
-                        Order order = OrderManager.getLastOrder(p.getName());
-                        if (order == null || order.isValidated()
-                                || (order.getStatus() != OrderStatus.CREATED
-                                    && order.getStatus() != OrderStatus.PENDING
-                                    && order.getStatus() != OrderStatus.PAYMENT_PENDING)) {
-                            MSG.sendMessage(p, "sem-pedido-pendente");
-                            return;
-                        }
+                FoliaScheduler.runAsync(plugin, () -> {
+                    Order order = OrderManager.getLastOrder(p.getName());
+                    if (order == null || order.isValidated()
+                            || (order.getStatus() != OrderStatus.CREATED
+                                && order.getStatus() != OrderStatus.PENDING
+                                && order.getStatus() != OrderStatus.PAYMENT_PENDING)) {
+                        MSG.sendMessage(p, "sem-pedido-pendente");
+                        return;
+                    }
 
-                        PixData pd = OrderManager.getPixData(order);
-                        if (pd != null && !pd.isPending()) {
-                            MSG.sendMessage(p, "sem-pedido-pendente");
-                            return;
-                        }
+                    PixData pd = OrderManager.getPixData(order);
+                    if (pd != null && !pd.isPending()) {
+                        MSG.sendMessage(p, "sem-pedido-pendente");
+                        return;
+                    }
 
-                        try {
-                            if (!OrderManager.cancelOrder(order.getId(), "cancelled_by_player")) {
-                                MSG.sendMessage(p, "erro-cancelar");
-                                SoundManager.play(p, SoundManager.CONNECTION_ERROR);
-                                return;
-                            }
-
-                            OrderManager.refreshStatsCacheAsync(plugin);
-                            TimeManager.resetDelay(p.getName(), "create");
-
-                            Bukkit.getScheduler().runTask(plugin, () -> {
-                                InventoryManager.removeUnpaidMaps(p);
-                                SoundManager.play(p, SoundManager.PAYMENT_CANCELLED);
-                                MSG.sendActionBar(p, "actionbar-cancelado");
-                                MSG.sendMessage(p, "cancelado");
-                                InventoryManager.refreshOpenInventory(p);
-
-                                AutoPixEventDispatcher.dispatch(new PaymentCancelledEvent(
-                                        order.getId(), order.getPlayer(), p.getUniqueId(),
-                                        order.getProduct(), order.getTotal().doubleValue(),
-                                        pd != null ? pd.getPaymentId() : null,
-                                        "cancelled", "cancelled_by_player"));
-                            });
-                        } catch (Exception e) {
-                            plugin.getLogger().warning("Erro ao cancelar pedido de " + p.getName() + ": " + e.getMessage());
+                    try {
+                        if (!OrderManager.cancelOrder(order.getId(), "cancelled_by_player")) {
                             MSG.sendMessage(p, "erro-cancelar");
                             SoundManager.play(p, SoundManager.CONNECTION_ERROR);
+                            return;
                         }
+
+                        OrderManager.refreshStatsCacheAsync(plugin);
+                        TimeManager.resetDelay(p.getName(), "create");
+
+                        FoliaScheduler.runForEntity(plugin, p, () -> {
+                            if (!p.isOnline()) return;
+                            InventoryManager.removeUnpaidMaps(p);
+                            SoundManager.play(p, SoundManager.PAYMENT_CANCELLED);
+                            MSG.sendActionBar(p, "actionbar-cancelado");
+                            MSG.sendMessage(p, "cancelado");
+                            InventoryManager.refreshOpenInventory(p);
+                        });
+                        AutoPixEventDispatcher.dispatch(new PaymentCancelledEvent(
+                                order.getId(), order.getPlayer(), p.getUniqueId(),
+                                order.getProduct(), order.getTotal().doubleValue(),
+                                pd != null ? pd.getPaymentId() : null,
+                                "cancelled", "cancelled_by_player"));
+                    } catch (Exception e) {
+                        plugin.getLogger().warning("Erro ao cancelar pedido de " + p.getName() + ": " + e.getMessage());
+                        MSG.sendMessage(p, "erro-cancelar");
+                        SoundManager.play(p, SoundManager.CONNECTION_ERROR);
                     }
-                }.runTaskAsynchronously(plugin);
+                });
                 return true;
             } else if (sub.equals("reload")) {
                 if (!sender.hasPermission("autopix.admin")) {
@@ -227,7 +224,7 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
                     }
                 }
 
-                Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                FoliaScheduler.runAsync(plugin, () -> {
                     List<DonorInfo> topDonors = OrderManager.getTopDonors();
                     if (topDonors.isEmpty()) {
                         MSG.sendMessage(sender, "sem-doadores");
@@ -246,7 +243,7 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
                     message.append("\n");
 
                     final String finalOutput = message.toString();
-                    Bukkit.getScheduler().runTask(plugin, () -> sender.sendMessage(finalOutput));
+                    FoliaScheduler.runForSender(plugin, sender, () -> sender.sendMessage(finalOutput));
                 });
                 return true;
             }
@@ -262,7 +259,7 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
         int maxMinutes = Math.max(1, config.getInt("mapa.tempo-pagar", 30));
         boolean automaticMode = config.getBoolean("automatico.ativado", true);
 
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        FoliaScheduler.runAsync(plugin, () -> {
             List<Order> orders = OrderManager.getOrders(player);
             if (orders.isEmpty()) {
                 MSG.sendMessage(sender, "sem-ordens");
@@ -285,7 +282,7 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
 
             message.append("\n");
             final String finalOutput = message.toString();
-            Bukkit.getScheduler().runTask(plugin, () -> sender.sendMessage(finalOutput));
+            FoliaScheduler.runForSender(plugin, sender, () -> sender.sendMessage(finalOutput));
         });
     }
 

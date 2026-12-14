@@ -15,6 +15,7 @@ import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
 
 import io.github.warleysr.autopix.AutoPix;
+import io.github.warleysr.autopix.FoliaScheduler;
 import io.github.warleysr.autopix.domain.Order;
 
 public final class DiscordNotifier {
@@ -55,7 +56,7 @@ public final class DiscordNotifier {
 
         Runnable task = () -> sendWebhookPayload(plugin, order.getId(), webhookUrl, username, title, description, color);
         if (Bukkit.getServer() != null && plugin.isEnabled()) {
-            Bukkit.getScheduler().runTaskAsynchronously(plugin, task);
+            FoliaScheduler.runAsync(plugin, task);
         } else {
             task.run();
         }
@@ -105,7 +106,7 @@ public final class DiscordNotifier {
             connection.setReadTimeout(8000);
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            connection.setRequestProperty("User-Agent", "BetterAutoPix/1.1");
+            connection.setRequestProperty("User-Agent", "BetterAutoPix/1.0");
 
             byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
             try (OutputStream out = connection.getOutputStream()) {

@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0-SNAPSHOT
+## 1.0
 
 ### Independência e Identidade BetterAutoPix (NeoLabs)
 - Definida a identidade independente **BetterAutoPix** mantida pela **NeoLabs** (`io.github.gabifurbr:betterautopix`, `GabiFurBR/autopix`), preservando a autoria original de **WarleySR**, licença **MIT** (`LICENSE` preservado na raiz do JAR), atribuição a `@rapust/QRCodeMap` e cabeçalhos **Apache License 2.0** do ZXing embarcado.
@@ -28,13 +28,14 @@
 - Documentada a seção `automatico.webhook.*` em `config.yml` e aplicada redação de segredos (`Bearer`, `APP_USR-`, `npg_`, URLs JDBC com senha e URLs do Discord Webhook) nos logs de erro.
 
 ### Thread Safety, Menus, QR Code, Sons e Comandos
-- Corrigido `AutoPix.onDisable()` para encerrar webhook, cancelar todas as tarefas agendadas do plugin (`Bukkit.getScheduler().cancelTasks(this)`), limpar carrinhos e fechar o pool HikariCP em ordem segura; `HOLOGRAM_TASK` agora valida `isDatabaseReady()`.
+- Adicionado suporte nativo ao **Folia** (`folia-supported: true` no `plugin.yml`) com fachada unificada `FoliaScheduler` (`AsyncScheduler`, `GlobalRegionScheduler` e `EntityScheduler`), eliminando chamadas ao legado `Bukkit.getScheduler()` e garantindo segurança por região em operações de inventário, mapa QR, sons, mensagens, comandos de console e eventos.
+- Corrigido `AutoPix.onDisable()` para encerrar webhook, cancelar todas as tarefas agendadas do plugin (`FoliaScheduler.cancelAll(this)`), limpar carrinhos e fechar o pool HikariCP em ordem segura; `HOLOGRAM_TASK` agora valida `isDatabaseReady()`.
 - `CartManager.saveToDatabase` agora sincroniza por lock por UUID em vez de lock estático global; `DeliveryManager.defaultMainThreadExecutor` descarta tarefas quando o plugin já foi desabilitado.
 - Restaurado o acesso ao menu de confirmação (`menu.confirmar`) com **clique direito** na loja (mantendo **clique esquerdo** para o carrinho), com sessão por jogador para aplicação de cupom no chat e unificação da entrega segura de mapa QR sem bloqueio prematuro pela mão ocupada.
 - Bloqueado `InventoryDragEvent` em todos os inventários do plugin, corrigido mapeamento de botão de histórico por menu, corrigido clique no histórico para usar o `orderId` exato do slot clicado, e adicionada tag `PersistentDataContainer` (`payment_map`) aos mapas QR junto com `getItemInMainHand()`.
 - Implementados 9 gatilhos independentes de som (`sons.*`) via `Registry.SOUNDS`, verificação de permissão `autopix.use` em todos os subcomandos de jogador, aviso `validar-modo-automatico`, validação estrita de E2E (`^[Ee][A-Za-z0-9]{31}$`) e proteção contra servidor nulo em `getPlayer()` nos eventos.
 
 ### Compatibilidade Java 21 / Paper 1.21.4+, Empacotamento e Testes
-- Alvo de compilação ajustado para **Java 21** (`<maven.compiler.release>21</maven.compiler.release>`) e **Paper API `1.21.4-R0.1-SNAPSHOT`** (`api-version: '1.21'`), compatível em runtime com Java 21–25+ e Paper/Purpur 1.21.x–26.3 (excluindo 1.20.x e anteriores).
+- Alvo de compilação ajustado para **Java 21** (`<maven.compiler.release>21</maven.compiler.release>`) e **Paper API `1.21.4-R0.1-SNAPSHOT`** (`api-version: '1.21'`, `folia-supported: true`), compatível em runtime com Java 21–25+ e Paper/Purpur/Folia 1.21.4–26.3 (excluindo 1.20.x e anteriores).
 - Corrigido empacotamento `maven-shade-plugin`: exclusão de `org/slf4j/**` e `org/checkerframework/**`, relocation de `com.zaxxer.hikari` e `org.json.simple` para `io.github.gabifurbr.betterautopix.libs.*`, e filtro por artefato para evitar sobrescrever o `LICENSE` MIT do projeto.
 - Corrigido e expandido o conjunto de testes automatizados JUnit 5 (`AutoPixAuditTest` e testes complementares).

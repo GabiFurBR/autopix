@@ -26,6 +26,7 @@ import org.json.simple.JSONArray;
 import org.json.simple.parser.JSONParser;
 
 import io.github.warleysr.autopix.AutoPix;
+import io.github.warleysr.autopix.FoliaScheduler;
 import io.github.warleysr.autopix.OrderManager;
 import io.github.warleysr.autopix.api.Cart;
 import io.github.warleysr.autopix.api.CartResult;
@@ -59,7 +60,7 @@ public final class CartManager {
         if (uuid == null || CARTS.containsKey(uuid)) return;
         AutoPix plugin = AutoPix.getInstance();
         if (plugin != null && plugin.isEnabled() && Bukkit.getServer() != null) {
-            Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            FoliaScheduler.runAsync(plugin, () -> {
                 if (!OrderManager.isDatabaseReady()) return;
                 CartState loaded = loadFromDatabase(uuid);
                 CARTS.putIfAbsent(uuid, loaded);
@@ -512,14 +513,14 @@ public final class CartManager {
         if (existing != null) {
             return existing;
         }
-        // Avoid blocking Bukkit main thread on synchronous JDBC if called from primary thread
-        if (Bukkit.getServer() != null && Bukkit.isPrimaryThread()) {
+        // Avoid blocking Bukkit/Folia tick threads on synchronous JDBC
+        if (FoliaScheduler.isServerTickThread()) {
             CartState fresh = new CartState();
             CartState prev = CARTS.putIfAbsent(uuid, fresh);
             if (prev != null) return prev;
             AutoPix plugin = AutoPix.getInstance();
             if (plugin != null && plugin.isEnabled() && OrderManager.isDatabaseReady()) {
-                Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                FoliaScheduler.runAsync(plugin, () -> {
                     CartState loaded = loadFromDatabase(uuid);
                     synchronized (fresh) {
                         if (fresh.items.isEmpty() && !loaded.items.isEmpty()) {
@@ -548,7 +549,7 @@ public final class CartManager {
         AutoPix plugin = AutoPix.getInstance();
         Runnable task = () -> saveToDatabase(uuid, state);
         if (plugin != null && plugin.isEnabled() && Bukkit.getServer() != null) {
-            Bukkit.getScheduler().runTaskAsynchronously(plugin, task);
+            FoliaScheduler.runAsync(plugin, task);
         } else {
             task.run();
         }

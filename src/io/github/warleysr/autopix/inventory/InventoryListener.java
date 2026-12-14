@@ -34,9 +34,9 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.scheduler.BukkitRunnable;
 
 import io.github.warleysr.autopix.AutoPix;
+import io.github.warleysr.autopix.FoliaScheduler;
 import io.github.warleysr.autopix.MSG;
 import io.github.warleysr.autopix.api.AutoPixAPI;
 import io.github.warleysr.autopix.api.OrderStatus;
@@ -307,9 +307,7 @@ public class InventoryListener implements Listener {
                     op.getCommands()
             ));
 
-            new BukkitRunnable() {
-                @Override
-                public void run() {
+            FoliaScheduler.runAsync(plugin, () -> {
                     PixData createdPixData = null;
                     boolean automaticMode = plugin.getConfig().getBoolean("automatico.ativado", true);
                     boolean orderPersisted = false;
@@ -405,37 +403,35 @@ public class InventoryListener implements Listener {
                         final OrderProduct mapProduct = new OrderProduct(
                                 op.getProduct(), finalPrice, op.getIcon(), op.getPreCommands(), op.getCommands());
 
-                        new BukkitRunnable() {
-                            @Override
-                            public void run() {
-                                for (String preCmd : op.getPreCommands()) {
-                                    Bukkit.dispatchCommand(Bukkit.getConsoleSender(),
-                                            preCmd.replace("{player}", playerName));
-                                }
-
-                                if (p.isOnline()) {
-                                    if ((automaticMode || generateMap) && qr != null) {
-                                        ItemStack map = ImageCreator.generateMap(qr, p, mapProduct);
-                                        if (!InventoryManager.deliverPaymentMapSafely(p, map)) {
-                                            MSG.sendMessage(p, "mao-vazia");
-                                        }
-                                    }
-
-                                    SoundManager.play(p, SoundManager.GENERATE_QR);
-                                    MSG.sendTitle(p, "titulo-qr", "subtitulo-qr", 10, 70, 20,
-                                            "{produto}", op.getProduct(),
-                                            "{tempo}", Integer.toString(maxMinutes));
-                                    MSG.sendActionBar(p, "actionbar-pendente",
-                                            "{produto}", op.getProduct(),
-                                            "{tempo}", Integer.toString(maxMinutes));
-                                }
-
-                                AutoPixEventDispatcher.dispatch(new OrderCreatedEvent(
-                                        ord.getId(), ord.getPlayer(), playerUuid,
-                                        ord.getProduct(), ord.getTotal().doubleValue(), finalPaymentId,
-                                        "pending", ord.getCreated().getTime(), qrPayload, orderItems));
+                        FoliaScheduler.runGlobal(plugin, () -> {
+                            for (String preCmd : op.getPreCommands()) {
+                                Bukkit.dispatchCommand(Bukkit.getConsoleSender(),
+                                        preCmd.replace("{player}", playerName));
                             }
-                        }.runTask(plugin);
+
+                            AutoPixEventDispatcher.dispatch(new OrderCreatedEvent(
+                                    ord.getId(), ord.getPlayer(), playerUuid,
+                                    ord.getProduct(), ord.getTotal().doubleValue(), finalPaymentId,
+                                    "pending", ord.getCreated().getTime(), qrPayload, orderItems));
+                        });
+
+                        FoliaScheduler.runForEntity(plugin, p, () -> {
+                            if (!p.isOnline()) return;
+                            if ((automaticMode || generateMap) && qr != null) {
+                                ItemStack map = ImageCreator.generateMap(qr, p, mapProduct);
+                                if (!InventoryManager.deliverPaymentMapSafely(p, map)) {
+                                    MSG.sendMessage(p, "mao-vazia");
+                                }
+                            }
+
+                            SoundManager.play(p, SoundManager.GENERATE_QR);
+                            MSG.sendTitle(p, "titulo-qr", "subtitulo-qr", 10, 70, 20,
+                                    "{produto}", op.getProduct(),
+                                    "{tempo}", Integer.toString(maxMinutes));
+                            MSG.sendActionBar(p, "actionbar-pendente",
+                                    "{produto}", op.getProduct(),
+                                    "{tempo}", Integer.toString(maxMinutes));
+                        });
 
                     } catch (Exception ex) {
                         if (!orderPersisted && createdPixData != null && automaticMode) {
@@ -451,8 +447,7 @@ public class InventoryListener implements Listener {
                     } finally {
                         OrderManager.releaseCreateLock(playerName);
                     }
-                }
-            }.runTaskAsynchronously(plugin);
+            });
         } else if (isHistoryMenu) {
             e.setCancelled(true);
             if (e.getClickedInventory() == null || !e.getClickedInventory().equals(topInv)) return;
@@ -480,7 +475,7 @@ public class InventoryListener implements Listener {
                     if (!TimeManager.canExecute(plugin, p, "cancel")) {
                         return;
                     }
-                    Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                    FoliaScheduler.runAsync(plugin, () -> {
                         Order targetOrder = OrderManager.getOrderById(clickedOrderId);
                         if (targetOrder == null || targetOrder.isValidated()
                                 || !isOrderOwnedByPlayer(targetOrder, p)
@@ -498,22 +493,23 @@ public class InventoryListener implements Listener {
                         }
                         OrderManager.refreshStatsCacheAsync(plugin);
                         TimeManager.resetDelay(p.getName(), "create");
-                        Bukkit.getScheduler().runTask(plugin, () -> {
+                        FoliaScheduler.runForEntity(plugin, p, () -> {
+                            if (!p.isOnline()) return;
                             InventoryManager.removeUnpaidMaps(p);
                             SoundManager.play(p, SoundManager.PAYMENT_CANCELLED);
                             MSG.sendActionBar(p, "actionbar-cancelado");
                             MSG.sendMessage(p, "cancelado");
                             InventoryManager.refreshOpenInventory(p);
-                            AutoPixEventDispatcher.dispatch(new PaymentCancelledEvent(
-                                    targetOrder.getId(), targetOrder.getPlayer(), p.getUniqueId(),
-                                    targetOrder.getProduct(), targetOrder.getTotal().doubleValue(),
-                                    pd != null ? pd.getPaymentId() : null,
-                                    "cancelled", "cancelled_by_player"));
                         });
+                        AutoPixEventDispatcher.dispatch(new PaymentCancelledEvent(
+                                targetOrder.getId(), targetOrder.getPlayer(), p.getUniqueId(),
+                                targetOrder.getProduct(), targetOrder.getTotal().doubleValue(),
+                                pd != null ? pd.getPaymentId() : null,
+                                "cancelled", "cancelled_by_player"));
                     });
                 } else {
                     p.closeInventory();
-                    Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                    FoliaScheduler.runAsync(plugin, () -> {
                         Order targetOrder = OrderManager.getOrderById(clickedOrderId);
                         if (targetOrder != null && !targetOrder.isValidated()
                                 && isOrderOwnedByPlayer(targetOrder, p)
@@ -614,15 +610,13 @@ public class InventoryListener implements Listener {
         final AutoPix plugin = AutoPix.getInstance();
         if (plugin == null) return;
 
-        new BukkitRunnable() {
-            @Override
-            public void run() {
+        FoliaScheduler.runAsync(plugin, () -> {
                 if (!OrderManager.isDatabaseReady() || OrderManager.isShuttingDown()) {
                     return;
                 }
                 Order order = OrderManager.getLastOrder(p.getName());
                 if (order == null) {
-                    Bukkit.getScheduler().runTask(plugin, () -> {
+                    FoliaScheduler.runForEntity(plugin, p, () -> {
                         if (p.isOnline()) InventoryManager.removeUnpaidMaps(p);
                     });
                     return;
@@ -633,7 +627,7 @@ public class InventoryListener implements Listener {
                         Math.max(0L, System.currentTimeMillis() - order.getCreated().getTime()));
 
                 if (order.isValidated() || elapsedMinutes >= maxMinutes) {
-                    Bukkit.getScheduler().runTask(plugin, () -> {
+                    FoliaScheduler.runForEntity(plugin, p, () -> {
                         if (p.isOnline()) InventoryManager.removeUnpaidMaps(p);
                     });
                     return;
@@ -648,7 +642,7 @@ public class InventoryListener implements Listener {
 
                 PixData pd = OrderManager.getPixData(order);
                 if (pd == null || !pd.isPending()) {
-                    Bukkit.getScheduler().runTask(plugin, () -> {
+                    FoliaScheduler.runForEntity(plugin, p, () -> {
                         if (p.isOnline()) InventoryManager.removeUnpaidMaps(p);
                     });
                     return;
@@ -657,30 +651,26 @@ public class InventoryListener implements Listener {
                 final long remainingMinutes = Math.max(1L, maxMinutes - elapsedMinutes);
                 try {
                     final BufferedImage qrCode = ImageCreator.generateQR(pd.getQrCode());
-                    new BukkitRunnable() {
-                        @Override
-                        public void run() {
-                            if (!p.isOnline()) return;
-                            int mapSlot = InventoryManager.findPaymentMapSlot(p);
-                            if (mapSlot >= 0) {
-                                ItemStack map = ImageCreator.generateMap(qrCode, p, op);
-                                p.getInventory().setItem(mapSlot, map);
-                            }
-                            MSG.sendMessage(p, "pedido-recuperado-join",
-                                    "{produto}", order.getProduct(),
-                                    "{tempo}", Long.toString(remainingMinutes),
-                                    "{id}", Integer.toString(order.getId()));
-                            MSG.sendActionBar(p, "actionbar-pendente",
-                                    "{produto}", order.getProduct(),
-                                    "{tempo}", Long.toString(remainingMinutes));
+                    FoliaScheduler.runForEntity(plugin, p, () -> {
+                        if (!p.isOnline()) return;
+                        int mapSlot = InventoryManager.findPaymentMapSlot(p);
+                        if (mapSlot >= 0) {
+                            ItemStack map = ImageCreator.generateMap(qrCode, p, op);
+                            p.getInventory().setItem(mapSlot, map);
                         }
-                    }.runTask(plugin);
+                        MSG.sendMessage(p, "pedido-recuperado-join",
+                                "{produto}", order.getProduct(),
+                                "{tempo}", Long.toString(remainingMinutes),
+                                "{id}", Integer.toString(order.getId()));
+                        MSG.sendActionBar(p, "actionbar-pendente",
+                                "{produto}", order.getProduct(),
+                                "{tempo}", Long.toString(remainingMinutes));
+                    });
                 } catch (Exception ex) {
                     plugin.getLogger().warning("Erro ao recuperar QR Code no login de "
                             + p.getName() + ": " + ex.getMessage());
                 }
-            }
-        }.runTaskAsynchronously(plugin);
+        });
     }
 
     @EventHandler
@@ -762,7 +752,7 @@ public class InventoryListener implements Listener {
             SET_CART_COUPON.remove(playerKey);
             final String totalFormatted = String.format(Locale.ROOT, "%.2f", CartManager.getTotal(p)).replace('.', ',');
             SoundManager.play(p, SoundManager.CONFIRM_PURCHASE);
-            Bukkit.getScheduler().runTask(AutoPix.getInstance(), () -> {
+            FoliaScheduler.runForEntity(AutoPix.getInstance(), p, () -> {
                 if (p.isOnline()) {
                     p.sendMessage("§b[BetterAutoPix] §aCupom " + coupon + " aplicado: -" + discount
                             + "%. Total: §fR$ " + totalFormatted);
@@ -855,14 +845,11 @@ public class InventoryListener implements Listener {
         final BigDecimal finalPrice = newPrice;
         final String couponName = matchedCoupon;
         final int finalDiscount = discount;
-        new BukkitRunnable() {
-            @Override
-            public void run() {
-                if (p.isOnline()) {
-                    InventoryManager.openConfirmation(p, session.menu, session.slot, op, finalPrice, couponName, finalDiscount);
-                }
+        FoliaScheduler.runForEntity(AutoPix.getInstance(), p, () -> {
+            if (p.isOnline()) {
+                InventoryManager.openConfirmation(p, session.menu, session.slot, op, finalPrice, couponName, finalDiscount);
             }
-        }.runTask(AutoPix.getInstance());
+        });
     }
 
     private static String findCouponKeyIgnoreCase(FileConfiguration cfg, String input) {

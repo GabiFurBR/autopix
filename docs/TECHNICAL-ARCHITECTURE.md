@@ -11,7 +11,7 @@ Todo o código da aplicação mantém o namespace `io.github.warleysr.autopix.*`
 
 | Pacote | Classes Principais | Responsabilidade |
 | :--- | :--- | :--- |
-| `io.github.warleysr.autopix` | `AutoPix`, `OrderManager`, `DatabaseMigrationRunner`, `MSG`, `SoundManager`, `TimeManager` | Bootstrap, agendamento de tasks, pool HikariCP, migrações V1–V6, máquina de estados, mensagens, 9 gatilhos de som, cooldowns e redação de segredos |
+| `io.github.warleysr.autopix` | `AutoPix`, `FoliaScheduler`, `OrderManager`, `DatabaseMigrationRunner`, `MSG`, `SoundManager`, `TimeManager` | Bootstrap, agendamento Paper/Folia (`AsyncScheduler`, `GlobalRegionScheduler`, `EntityScheduler`), pool HikariCP, migrações V1–V6, máquina de estados, mensagens, 9 gatilhos de som, cooldowns e redação de segredos |
 | `...autopix.api` | `AutoPixAPI`, `Cart`, `CartResult`, `CheckoutRequest`, `DeliveryStatus`, `OrderCreationResult`, `OrderStatus`, `Payment`, `PaymentStatus`, `Subscription`, `SubscriptionInvoice`, `SubscriptionResult`, `SubscriptionStatus` | Fachada pública (`CompletionStage` + métodos legados de carrinho/checkout) |
 | `...autopix.cart` | `CartImpl`, `CartManager` | Cache em memória + persistência JDBC (`autopix_carts`, `autopix_cart_items`) com lock por UUID e `BigDecimal` |
 | `...autopix.catalog` | `CatalogManager`, `Category`, `Product`, `Offer`, `OfferType`, `DeliveryConfig`, `DeliveryType`, `CustomDonationConfig` | Leitura e validação atômica de `catalog.yml` com fallback para `config.yml` |
@@ -28,8 +28,8 @@ Todo o código da aplicação mantém o namespace `io.github.warleysr.autopix.*`
 | `com.google.zxing.**` | 35 classes ZXing | Encoder QR Code embarcado sob **Apache License 2.0** |
 
 ### Shaded JAR e Relocations (`pom.xml`)
-- **Coordenadas Maven**: `io.github.gabifurbr:betterautopix:1.1.0-SNAPSHOT`
-- **Alvo de compilação**: Java 21 (`<maven.compiler.release>21</maven.compiler.release>`) contra `paper-api:1.21.4-R0.1-SNAPSHOT` (`api-version: '1.21'`).
+- **Coordenadas Maven**: `io.github.gabifurbr:betterautopix:1.0`
+- **Alvo de compilação**: Java 21 (`<maven.compiler.release>21</maven.compiler.release>`) contra `paper-api:1.21.4-R0.1-SNAPSHOT` (`api-version: '1.21'`, `folia-supported: true`).
 - **Relocations internas**:
   - `com.zaxxer.hikari` -> `io.github.gabifurbr.betterautopix.libs.hikari`
   - `org.json.simple` -> `io.github.gabifurbr.betterautopix.libs.jsonsimple`
@@ -157,9 +157,11 @@ Executada uma única vez na inicialização (`INITIAL_RECOVERY_DONE`):
 
 ## 6. Modelo de Thread-Safety e Ciclo de Vida de Shutdown
 
-### Separação Estrita de Threads
-- **Main Thread (Bukkit)**: proibida de executar JDBC (`OrderManager.getConnection()` valida `!isOnMainThread()` e lança `IllegalStateException`) ou HTTP. Responsável por UI/inventários, `Bukkit.dispatchCommand`, reprodução de sons (`SoundManager`) e disparo de eventos (`AutoPixEventDispatcher`).
-- **Async Workers / HTTP**: executam JDBC, chamadas ao Mercado Pago, geração de imagem QR (`BufferedImage`) e envio do Discord Webhook.
+### Separação Estrita de Threads (Paper & Folia)
+- **Global Region / Main Thread**: responsável por `Bukkit.dispatchCommand(Bukkit.getConsoleSender(), ...)`, disparo de eventos globais (`AutoPixEventDispatcher`), ciclo de vida (`plugin.setEnabled(false)`) e mensagens de console via `FoliaScheduler.runGlobal(...)`.
+- **Entity Region Thread (`EntityScheduler`)**: responsável por operações por jogador — abertura/atualização de inventários (`InventoryManager`), entrega/remoção do mapa QR (`deliverPaymentMapSafely`, `removeUnpaidMaps`, `ImageCreator.generateMap`), sons (`SoundManager`), títulos, actionbars e mensagens (`MSG`) via `FoliaScheduler.runForEntity(...)`.
+- **Bloqueio de I/O em Tick Threads**: `OrderManager.getConnection()` valida `!isOnMainThread()` (via `FoliaScheduler.isServerTickThread()`, cobrindo a main thread do Paper, a global tick thread do Folia e region tick threads do Folia) e lança `IllegalStateException` se JDBC bloqueante for chamado em qualquer tick thread.
+- **Async Workers / HTTP**: agendados via `FoliaScheduler.runAsync*` (`AsyncScheduler`), executando JDBC, chamadas ao Mercado Pago, geração de imagem QR (`BufferedImage`) e envio do Discord Webhook.
 - **Locks granulares**:
   - `CartManager.saveToDatabase`: lock por `UUID` do jogador (`SAVE_LOCKS`).
   - `AutoPixAPI.WEBHOOK_PAYMENT_LOCKS`: lock por `paymentId` com despejo automático quando acima de `4096` entradas sem uso.
@@ -170,7 +172,7 @@ Executada uma única vez na inicialização (`INITIAL_RECOVERY_DONE`):
 2. Encerra `WebhookHttpServer.stop()` (drain gracioso).
 3. Cancela tasks nomeadas (`VALIDATE_TASK`, `MAPS_TASK`, `HOLOGRAM_TASK`, `SUBSCRIPTION_TASK`).
 4. Limpa cache de carrinhos em memória (`CartManager.clearAll()`).
-5. Cancela todas as tarefas restantes agendadas pelo plugin (`Bukkit.getScheduler().cancelTasks(this)`).
+5. Cancela todas as tarefas restantes agendadas pelo plugin (`FoliaScheduler.cancelAll(this)` — `AsyncScheduler` + `GlobalRegionScheduler`).
 6. Fecha o pool HikariCP (`OrderManager.shutdown()`).
 
 ---
