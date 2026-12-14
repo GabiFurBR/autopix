@@ -1,68 +1,92 @@
-# Erros
-in-game: '&b[AutoPix] &cEste comando so pode ser usado dentro do jogo.'
-sem-permissao: '&b[AutoPix] &cVoce nao possui permissao!'
-erro-sql: '&b[AutoPix] &cErro ao iniciar conexao ao banco. Verifique o erro: {mensagem}'
-erro: '&b[AutoPix] &cOcorreu um erro. Tente novamente mais tarde.'
-aguarde: '&b[AutoPix] &cAguarde mais &f{tempo} &csegundos para executar essa acao novamente.'
-db-invalido: '&b[AutoPix] &cO tipo de banco de dados informado nao e valido.'
+# Erros e Protecao
+in-game: '&b[BetterAutoPix] &cEste comando so pode ser usado dentro do jogo.'
+sem-permissao: '&b[BetterAutoPix] &cVoce nao possui permissao!'
+erro-sql: '&b[BetterAutoPix] &cErro ao iniciar conexao ao banco. Verifique o erro: {mensagem}'
+erro: '&b[BetterAutoPix] &cOcorreu um erro. Tente novamente mais tarde.'
+aguarde: '&b[BetterAutoPix] &cAguarde mais &f{tempo} &csegundos para executar essa acao novamente.'
+db-invalido: '&b[BetterAutoPix] &cO tipo de banco de dados informado nao e valido.'
+processando-pedido: '&b[BetterAutoPix] &eSeu pedido ja esta sendo gerado. Aguarde alguns instantes...'
 
-
-# Titulo
+# Titulos e Subtitulos
 titulo-qr: '&a&lScaneie o código &b&lQR'
 subtitulo-qr: '&7&le pague pelo &c&lPIX&7&l. Use &f&l/pix info'
+titulo-aprovado: '&a&lPAGAMENTO APROVADO!'
+subtitulo-aprovado: '&fProduto &e{produto} &fentregue com sucesso!'
+titulo-rejeitado: '&c&lPAGAMENTO NAO APROVADO'
+subtitulo-rejeitado: '&7Verifique o status do seu pedido em &f/pix lista'
+titulo-expirado: '&c&lPEDIDO EXPIRADO'
+subtitulo-expirado: '&7O tempo para pagamento do pedido &f#{id} &7acabou.'
+
+# Actionbars
+actionbar-gerando: '&e⏳ Gerando cobrança PIX para &f{produto}&e...'
+actionbar-pendente: '&e⏳ PIX pendente (&f{produto}&e) - Tempo restante: &f{tempo} min'
+actionbar-aprovado: '&a✔ Pagamento do produto &f{produto} &aaprovado!'
+actionbar-cancelado: '&c✖ Pedido PIX cancelado.'
+actionbar-expirado: '&c⏰ Seu pedido PIX expirou por falta de pagamento.'
+
+# Notificacoes no Chat
+pagamento-aprovado-chat: '&b[BetterAutoPix] &aSeu pagamento do produto &f{produto} &a(&fR${preco}&a) foi aprovado!'
+pagamento-rejeitado-chat: '&b[BetterAutoPix] &cSeu pagamento do pedido &f#{id} &cnão foi aprovado ({status}).'
+pedido-expirado-chat: '&b[BetterAutoPix] &cSeu pedido &f#{id} &c(&f{produto}&c) expirou após &f{tempo} &cminutos sem pagamento.'
+pedido-recuperado-join: '&b[BetterAutoPix] &eVocê possui um pedido PIX pendente (&f{produto}&e). Restam &f{tempo} min &epara pagar ou use &f/pix cancelar&e.'
 
 # Ajuda
 ajuda-autopix:
-- '&7=========== &bAutoPix &7==========='
+- '&7=========== &bBetterAutoPix &7==========='
+- '&b/comprarpix &f- &7Abrir loja de produtos por PIX'
 - '&b/pix info &f- &7Ver instrucoes de validacao'
 - '&b/pix lista &f- &7Ver suas transacoes criadas'
+- '&b/pix historico &f- &7Abrir menu visual de pedidos'
+- '&b/pix cancelar &f- &7Cancelar pedido pendente atual'
+- '&b/pix top &f- &7Ver ranking de compradores'
 - '&b/pix validar <Codigo> &7- Validar uma transacao por PIX'
 - ' '
 
 # Lista
-ajuda-lista: '&b[AutoPix] &cUse &f/ap lista <Jogador> &c.'
-sem-ordens: '&b[AutoPix] &cNenhuma ordem PIX encontrada. Use &f/comprarpix&c.'
+ajuda-lista: '&b[BetterAutoPix] &cUse &f/ap lista <Jogador> &c.'
+sem-ordens: '&b[BetterAutoPix] &cNenhuma ordem PIX encontrada. Use &f/comprarpix&c.'
 cabecalho: '&7========== &bSuas ordens por PIX &7==========='
 corpo: '&7[&c{id}&7] {data} - &f{produto} (&cR${preco}&f) &7- {status}'
 
 # Top
-sem-doadores: '&b[AutoPix] &cAinda nao tivemos nenhum doador. Seja o primeiro!'
+sem-doadores: '&b[BetterAutoPix] &cAinda nao tivemos nenhum doador. Seja o primeiro!'
 cabecalho-top: '&7========== &bTop Doadores por PIX &7==========='
 corpo-top: '&a{doador} &f- Total: &cR${total}'
 
 # Validar
-ajuda-validar: '&b[AutoPix] &cUse &f/ap validar <ID do PIX>&c.'
-pix-invalido: '&b[AutoPix] &cO codigo informado nao e um PIX valido.'
-ja-validado: '&b[AutoPix] &cEste PIX ja foi validado antes.'
-erro-validar: '&b[AutoPix] &cOcorreu um erro ao validar. Tente novamente mais tarde.'
-pix-nao-validado: '&b[AutoPix] &cNao foi possivel validar o PIX. Verifique o codigo e tente novamente.'
-mao-vazia: '&b[AutoPix] &cVoce precisa estar com a mao vazia para receber o item.'
-validando: '&b[AutoPix] &aValidando seu PIX. Aguarde um pouco.'
-reload-executado: '&b[AutoPix] &aReload executado com sucesso.'
-criando-mapa: '&b[AutoPix] &aCriando mapa de pagamento. Aguarde...'
+ajuda-validar: '&b[BetterAutoPix] &cUse &f/ap validar <ID do PIX>&c.'
+pix-invalido: '&b[BetterAutoPix] &cO codigo informado nao e um PIX valido.'
+ja-validado: '&b[BetterAutoPix] &cEste PIX ja foi validado antes.'
+erro-validar: '&b[BetterAutoPix] &cOcorreu um erro ao validar. Tente novamente mais tarde.'
+pix-nao-validado: '&b[BetterAutoPix] &cNao foi possivel validar o PIX. Verifique o codigo e tente novamente.'
+validar-modo-automatico: '&b[BetterAutoPix] &eA validacao automatica esta ativada. Aguarde a confirmacao do pagamento ou use &f/pix historico&e.'
+mao-vazia: '&b[BetterAutoPix] &cVoce precisa estar com a mao vazia para receber o item.'
+validando: '&b[BetterAutoPix] &aValidando seu PIX. Aguarde um pouco.'
+reload-executado: '&b[BetterAutoPix] &aReload executado com sucesso.'
+criando-mapa: '&b[BetterAutoPix] &aCriando mapa de pagamento. Aguarde...'
 
 # Desconto
 inserir-cupom:
 - ' '
-- '&b[AutoPix] &aDigite no chat o cupom a ser aplicado'
-- '&b[AutoPix] &aou digite "&fcancelar&a" para desistir da compra.'
+- '&b[BetterAutoPix] &aDigite no chat o cupom a ser aplicado'
+- '&b[BetterAutoPix] &aou digite "&fcancelar&a" para desistir da compra.'
 - ' '
-cupom-invalido: '&b[AutoPix] &cCupom invalido informado. Tente novamente.'
-cupom-nao-aplicavel: '&b[AutoPix] &cEste cupom nao pode ser aplicado neste produto.'
-cupom-expirado: '&b[AutoPix] &cO cupom informado expirou.'
+cupom-invalido: '&b[BetterAutoPix] &cCupom invalido informado. Tente novamente.'
+cupom-nao-aplicavel: '&b[BetterAutoPix] &cEste cupom nao pode ser aplicado neste produto.'
+cupom-expirado: '&b[BetterAutoPix] &cO cupom informado expirou.'
 cupom-aplicado:
 - ' '
-- '&b[AutoPix] &aCupom de desconto aplicado com sucesso.'
-- '&b[AutoPix] &aVoce ganhou &f{porcentagem}% &ade desconto e'
-- '&b[AutoPix] &apagara &fR${valor} &ano produto &f{produto}&a.'
+- '&b[BetterAutoPix] &aCupom de desconto aplicado com sucesso.'
+- '&b[BetterAutoPix] &aVoce ganhou &f{porcentagem}% &ade desconto e'
+- '&b[BetterAutoPix] &apagara &fR${valor} &ano produto &f{produto}&a.'
 - ' '
-compra-cancelada: '&b[AutoPix] &cCompra cancelada.'
+compra-cancelada: '&b[BetterAutoPix] &cCompra cancelada.'
 
 # Cancelar
-sem-pedido-pendente: '&b[AutoPix] &cSem pedido pendente para cancelar.'
-erro-cancelar: '&b[AutoPix] &cErro ao cancelar pedido. Tente novamente.'
-cancelado: '&b[AutoPix] &aPedido cancelado com sucesso.'
+sem-pedido-pendente: '&b[BetterAutoPix] &cSem pedido pendente para cancelar.'
+erro-cancelar: '&b[BetterAutoPix] &cErro ao cancelar pedido. Tente novamente.'
+cancelado: '&b[BetterAutoPix] &aPedido cancelado com sucesso.'
 cancelar-primeiro: 
-- '&b[AutoPix] &cVoce gerou um pedido e não pagou.' 
-- '&b[AutoPix] &cPague-o ou use &f/pix cancelar &cpara'
-- '&b[AutoPix] &ccancelar antes de gerar outro.'
+- '&b[BetterAutoPix] &cVoce gerou um pedido e não pagou.' 
+- '&b[BetterAutoPix] &cPague-o ou use &f/pix cancelar &cpara'
+- '&b[BetterAutoPix] &ccancelar antes de gerar outro.'

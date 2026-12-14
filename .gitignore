@@ -1,0 +1,18 @@
+# Maven
+/target/
+
+# IDEs
+/.idea/
+/.vscode/
+*.iml
+.classpath
+.project
+.settings/
+
+# Local secrets, archives and generated configs
+.env
+.env.*
+!.env.example
+config-local.yml
+config-private.yml
+*.zip

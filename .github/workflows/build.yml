@@ -1,0 +1,92 @@
+name: Build BetterAutoPix
+
+on:
+  push:
+    branches: [master, main, develop, 'fix/**', 'refactor/**']
+  pull_request:
+    branches: [master, main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java-version: ['21', '25']
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Java ${{ matrix.java-version }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java-version }}
+          cache: maven
+
+      - name: Build and verify shaded plugin
+        run: mvn --batch-mode --no-transfer-progress clean verify
+
+      - name: Inspect shaded JAR hygiene
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHADED_JAR="$(find target -maxdepth 1 -type f -name 'betterautopix-*.jar' ! -name 'original-*' | head -n 1)"
+          if [[ -z "${SHADED_JAR}" || ! -f "${SHADED_JAR}" ]]; then
+            echo "ERROR: Shaded JAR target/betterautopix-*.jar not found."
+            exit 1
+          fi
+          echo "Inspecting ${SHADED_JAR}..."
+
+          JAR_LIST="$(jar tf "${SHADED_JAR}")"
+
+          for forbidden in \
+            '^org/bukkit/' \
+            '^io/papermc/' \
+            '^org/slf4j/' \
+            '^org/checkerframework/' \
+            '^com/zaxxer/hikari/' \
+            '^org/json/simple/' \
+            '(^|/)module-info\.class$' \
+            '^META-INF/.*\.(SF|DSA|RSA)$'; do
+            if grep -Eq "${forbidden}" <<< "${JAR_LIST}"; then
+              echo "ERROR: Forbidden entry matching '${forbidden}' found in ${SHADED_JAR}:"
+              grep -E "${forbidden}" <<< "${JAR_LIST}" | head -n 20
+              exit 1
+            fi
+          done
+
+          for required in \
+            '^io/github/gabifurbr/betterautopix/libs/hikari/' \
+            '^io/github/gabifurbr/betterautopix/libs/jsonsimple/' \
+            '^LICENSE$' \
+            '^plugin\.yml$' \
+            '^config\.yml$' \
+            '^catalog\.yml$' \
+            '^mensagens\.yml$' \
+            '^success\.png$'; do
+            if ! grep -Eq "${required}" <<< "${JAR_LIST}"; then
+              echo "ERROR: Required entry matching '${required}' missing from ${SHADED_JAR}."
+              exit 1
+            fi
+          done
+
+          if ! unzip -p "${SHADED_JAR}" LICENSE | grep -q "Warley"; then
+            echo "ERROR: Root LICENSE inside ${SHADED_JAR} does not preserve WarleySR MIT attribution."
+            exit 1
+          fi
+
+          echo "Shaded JAR hygiene verification passed."
+
+      - name: Upload plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: betterautopix-jdk${{ matrix.java-version }}
+          path: |
+            target/betterautopix-*.jar
+            !target/original-betterautopix-*.jar
+          if-no-files-found: error

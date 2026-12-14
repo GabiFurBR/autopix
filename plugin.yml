@@ -1,13 +1,22 @@
-name: AutoPix
-version: 1.0.26
+name: BetterAutoPix
+version: 1.0
 main: io.github.warleysr.autopix.AutoPix
-author: warleysr
-api-version: 1.13
-softdepend: [PlaceholderAPI]
+authors: [NeoLabs, WarleySR]
+website: https://github.com/GabiFurBR/autopix
+api-version: '1.21'
+folia-supported: true
+softdepend: [PlaceholderAPI, DiscordSRV, Skript, skript-reflect, skript-gui]
 commands:
   autopix:
-    description: Valida uma transacao realizada por PIX
+    description: Gerencia loja, carrinho e transacoes realizadas por PIX
     aliases: [ap, pix]
   autopixmenu:
     description: Abre o menu de itens disponivel para compra por PIX
     aliases: [comprarpix]
+permissions:
+  autopix.use:
+    description: Permite abrir a loja e o historico de pedidos PIX
+    default: true
+  autopix.admin:
+    description: Permite consultar pedidos de terceiros e recarregar o plugin
+    default: op

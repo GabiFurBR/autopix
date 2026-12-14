@@ -1,0 +1,15 @@
+catalog:
+  version: 1
+
+  # Define your own categories and products here.
+  # No server-specific ranks, currencies, or rewards are bundled by default.
+  custom_donation:
+    enabled: false
+    minimum: 1.00
+    maximum: 1000.00
+    allow_decimal: true
+    reward: null
+
+  categories: {}
+
+  products: {}
