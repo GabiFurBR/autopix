@@ -1192,65 +1192,10 @@ class AutoPixAuditTest {
     // =========================================================================
 
     @Test
-    void testSkriptFilesFormattingAndJavaApiAlignment() throws Exception {
-        File skriptDir = new File("scripts/neorankup/loja");
-        assertTrue(skriptDir.exists() && skriptDir.isDirectory(), "Diretorio scripts/neorankup/loja deve existir.");
+    void testNoNeoRankUpSpecificScriptsRemainAndJavaApiAlignment() throws Exception {
+        assertFalse(new File("scripts/neorankup").exists(),
+                "BetterAutoPix must not bundle NeoRankUP-specific scripts.");
 
-        String[] expectedFiles = {
-                "config.sk", "main.sk", "menus.sk", "categorias.sk",
-                "carrinho.sk", "checkout.sk", "pagamentos.sk", "assinaturas.sk", "entregas.sk"
-        };
-
-        for (String fileName : expectedFiles) {
-            File skFile = new File(skriptDir, fileName);
-            assertTrue(skFile.exists(), "Arquivo Skript obrigatorio ausente: " + fileName);
-            List<String> lines = Files.readAllLines(skFile.toPath(), StandardCharsets.UTF_8);
-            assertFalse(lines.isEmpty(), "Arquivo Skript vazio: " + fileName);
-
-            boolean insideIndentedBlock = false;
-            for (int i = 0; i < lines.size(); i++) {
-                String line = lines.get(i);
-                String trimmed = line.trim();
-                assertFalse(trimmed.startsWith("#"),
-                        "Arquivos .sk finais nao devem conter comentarios (" + fileName + ":" + (i + 1) + ")");
-
-                if (trimmed.isEmpty()) {
-                    // Blank line is only allowed before a top-level declaration (non-indented line)
-                    if (i + 1 < lines.size()) {
-                        String nextLine = lines.get(i + 1);
-                        boolean nextIsTopLevel = !nextLine.isEmpty()
-                                && !Character.isWhitespace(nextLine.charAt(0));
-                        assertTrue(nextIsTopLevel || !insideIndentedBlock,
-                                "Linha em branco interna encontrada dentro de bloco em " + fileName + ":" + (i + 1));
-                    }
-                } else {
-                    insideIndentedBlock = Character.isWhitespace(line.charAt(0));
-                }
-            }
-        }
-
-        // Verify categorias.sk has abrirMenuOfertas and custom donation button
-        String categoriasContent = Files.readString(new File(skriptDir, "categorias.sk").toPath(), StandardCharsets.UTF_8);
-        assertTrue(categoriasContent.contains("function abrirMenuOfertas("));
-        assertTrue(categoriasContent.contains(".hasOffers()"));
-        assertTrue(categoriasContent.contains(".getDisplayPrice()"));
-        assertTrue(categoriasContent.contains("iniciarDoacaoPersonalizada("));
-
-        // Verify checkout.sk has iniciarDoacaoPersonalizada and CheckoutRequest.customDonation
-        String checkoutContent = Files.readString(new File(skriptDir, "checkout.sk").toPath(), StandardCharsets.UTF_8);
-        assertTrue(checkoutContent.contains("function iniciarDoacaoPersonalizada("));
-        assertTrue(checkoutContent.contains("CheckoutRequest.customDonation("));
-
-        String deliveryContent = Files.readString(new File(skriptDir, "entregas.sk").toPath(), StandardCharsets.UTF_8);
-        assertTrue(deliveryContent.contains("function executarEntregaCustomLoja("));
-        assertTrue(deliveryContent.contains("addgem({_p}, {_amount})"));
-        assertTrue(deliveryContent.contains("addstars({_p}, {_amount})"));
-        assertTrue(deliveryContent.contains("addpumpcoins({_p}, {_amount})"));
-        assertTrue(deliveryContent.contains("if {_handler} is \"custom_donation_reward\":"));
-        assertTrue(deliveryContent.contains("::state} to \"APPLIED\""));
-        assertTrue(deliveryContent.contains("AutoPixAPI.confirmCustomDelivery("));
-
-        // Verify all methods invoked by Skript exist on the Java classes
         assertNotNull(CatalogManager.class.getMethod("getProductsByCategory", String.class));
         assertNotNull(CatalogManager.class.getMethod("getCustomDonationConfig"));
         assertNotNull(Product.class.getMethod("hasOffers"));
@@ -1267,13 +1212,6 @@ class AutoPixAuditTest {
         assertNotNull(AutoPixAPI.class.getMethod("payOrRenewSubscription", String.class));
         assertNotNull(SubscriptionResult.class.getMethod("getOrder"));
         assertNotNull(SubscriptionResult.class.getMethod("getPayment"));
-
-        // Verify catalog.yml loads all 6 required categories and valid products
-        for (String catId : CatalogManager.REQUIRED_CATEGORIES) {
-            assertNotNull(CatalogManager.getCategory(catId), "Categoria obrigatoria ausente: " + catId);
-            assertFalse(CatalogManager.getProductsByCategory(catId).isEmpty(),
-                    "Categoria " + catId + " deve possuir produtos carregados.");
-        }
     }
 
     // =========================================================================

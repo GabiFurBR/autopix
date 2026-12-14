@@ -29,7 +29,7 @@ on PaymentApprovedEvent:
     set {_produto} to event.getProduct()
     set {_valor} to event.getAmount()
     set {_pedido} to event.getOrderId()
-    broadcast "&b[AutoPix] &f%{_player}% &aadquiriu &e%{_produto}% &apor &aR$ %{_valor}%&a!"
+    broadcast "&b[BetterAutoPix] &f%{_player}% &aadquiriu &e%{_produto}% &apor &aR$ %{_valor}%&a!"
 ```
 
 ## 2. PlaceholderAPI (Implemented)

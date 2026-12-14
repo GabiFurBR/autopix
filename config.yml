@@ -57,7 +57,7 @@ menu:
       tamanho: 54
       preencher-fundo: false
       produtos:
-        VIP1:
+        produto_exemplo:
           preco: 0.23
           pre-comandos:
           - 'say {player} gerou uma ordem PIX!'
@@ -66,9 +66,9 @@ menu:
           icone:
             slot: 5
             material: diamond_sword
-            nome: '&6&lVIP 1 &7- &aR${preco}'
+            nome: '&6&lProduto de exemplo &7- &aR${preco}'
             descricao:
-            - '&7Vip por &c30 &7dias'
+            - '&7Descricao do produto de exemplo'
             - '&7Clique para comprar por &aPIX'
       historico:
         slot: 50
@@ -112,9 +112,9 @@ menu:
 cupons:
   desconto15:
     porcentagem: 15
-    validade: 31/12/2023
+    validade: 31/12/2099
     itens:
-    - vip1
+    - produto_exemplo
 
 # Configuracao legada mantida por compatibilidade
 som:

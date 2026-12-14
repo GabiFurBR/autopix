@@ -4,10 +4,10 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
     <groupId>io.github.gabifurbr</groupId>
-    <artifactId>autopix-neon</artifactId>
+    <artifactId>betterautopix</artifactId>
     <version>1.1.0-SNAPSHOT</version>
-    <name>AutoPix Neon</name>
-    <description>Community fork of AutoPix with PostgreSQL, Neon and pooled JDBC connections.</description>
+    <name>BetterAutoPix</name>
+    <description>Independently maintained AutoPix fork with PIX payments, multiple database backends and extensible server integrations.</description>
     <url>https://github.com/GabiFurBR/autopix</url>
 
     <properties>

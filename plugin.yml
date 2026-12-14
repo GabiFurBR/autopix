@@ -1,7 +1,7 @@
-name: AutoPix
-version: 1.1.0-neon
+name: BetterAutoPix
+version: 1.1.0-SNAPSHOT
 main: io.github.warleysr.autopix.AutoPix
-author: warleysr
+author: NeoLabs
 api-version: 1.13
 softdepend: [PlaceholderAPI, DiscordSRV, Skript, skript-reflect, skript-gui]
 commands:

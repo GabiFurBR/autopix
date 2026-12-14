@@ -21,14 +21,8 @@ import io.github.warleysr.autopix.AutoPix;
 
 public final class CatalogManager {
 
-    public static final List<String> REQUIRED_CATEGORIES = List.of(
-            "donations",
-            "vips",
-            "money",
-            "gems",
-            "event_coins",
-            "stars"
-    );
+    // Catalog categories are entirely server-defined; no game-mode categories are required.
+    public static final List<String> REQUIRED_CATEGORIES = List.of();
 
     public static final class CatalogSnapshot {
         private final int version;

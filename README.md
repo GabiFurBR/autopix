@@ -1,6 +1,6 @@
-# AutoPix Neon
+# BetterAutoPix
 
-Community fork of [AutoPix](https://github.com/warleysr/autopix), originally created by [WarleySR](https://github.com/warleysr). This fork preserves the original PIX and Mercado Pago workflow while adding first-class PostgreSQL/Neon support, pooled JDBC connections, strict payment idempotency, modernized menus, configurable sound effects, expanded PlaceholderAPI statistics, Bukkit events for Skript, and optional Discord Webhook notifications.
+BetterAutoPix is an independently maintained continuation of [AutoPix](https://github.com/warleysr/autopix), originally created by [WarleySR](https://github.com/warleysr). It preserves the original PIX and Mercado Pago workflow while adding PostgreSQL, MySQL and SQLite support, pooled JDBC connections, strict payment idempotency, modernized menus, configurable sound effects, expanded PlaceholderAPI statistics, Bukkit events, and optional Discord webhook notifications.
 
 ## Features
 
@@ -44,15 +44,15 @@ Run:
 mvn clean package
 ```
 
-This executes the JUnit 5 test suite and produces the shaded plugin JAR in `target/autopix-neon-1.1.0-SNAPSHOT.jar`.
+This executes the JUnit 5 test suite and produces the shaded plugin JAR in `target/betterautopix-1.1.0-SNAPSHOT.jar`.
 
-## Neon / PostgreSQL Configuration
+## PostgreSQL Configuration
 
-1. In the Neon Console, open **Connect** and select the branch, database and role you intend to use.
-2. Use the pooled endpoint hostname (containing `-pooler`) for a long-running game server with concurrent database operations.
-3. Copy the hostname, database, role and password into the local `plugins/AutoPix/config.yml` file.
-4. Keep `sslmode: require` and `channel-binding: require`.
-5. Use a dedicated Neon database for AutoPix rather than sharing application tables with a website.
+1. Create a PostgreSQL database and a dedicated database user for the plugin.
+2. Copy the host, database, username and password into `plugins/BetterAutoPix/config.yml`.
+3. Enable the SSL options required by your database provider.
+4. For hosted PostgreSQL services, prefer a connection pooler when the provider offers one.
+5. Keep database credentials out of public repositories.
 
 ```yaml
 database:
@@ -105,4 +105,4 @@ Package: `io.github.warleysr.autopix.events`
 
 ## Credits and License
 
-This repository is a community fork. The original project and its license notices are preserved. Thanks to WarleySR for AutoPix and to the QRCodeMap contributors referenced by the original project. See [LICENSE](LICENSE).
+This repository is a community fork. The original project and its license notices are preserved. BetterAutoPix is maintained by NeoLabs. Original AutoPix attribution and the QRCodeMap notices referenced by the upstream project are preserved. Thanks to WarleySR and the original contributors. See [LICENSE](LICENSE).
