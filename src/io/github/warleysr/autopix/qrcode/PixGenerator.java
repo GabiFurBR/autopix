@@ -36,7 +36,7 @@ public class PixGenerator {
             return null;
         }
         String cleanKey = key.trim();
-        String cleanName = sanitizeField(name != null ? name : "AutoPix", 25);
+        String cleanName = sanitizeField(name != null ? name : "BetterAutoPix", 25);
         String cleanDesc = sanitizeField(description != null ? description : "***", 25);
 
         String priceFmt = price.setScale(2, RoundingMode.UNNECESSARY).toPlainString();

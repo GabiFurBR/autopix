@@ -1,11 +1,13 @@
 package io.github.warleysr.autopix.discord;
 
 import java.io.OutputStream;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.util.Locale;
+import java.util.regex.Pattern;
 
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.file.FileConfiguration;
@@ -16,6 +18,10 @@ import io.github.warleysr.autopix.AutoPix;
 import io.github.warleysr.autopix.domain.Order;
 
 public final class DiscordNotifier {
+
+    private static final Pattern DISCORD_WEBHOOK_URL_PATTERN = Pattern.compile(
+            "https?://(?:ptb\\.|canary\\.)?discord(?:app)?\\.com/api/webhooks/[^\\s\"'<>]+",
+            Pattern.CASE_INSENSITIVE);
 
     private DiscordNotifier() {
     }
@@ -33,8 +39,11 @@ public final class DiscordNotifier {
             return;
         }
 
-        String formattedPrice = String.format(Locale.ROOT, "%.2f", order.getPrice()).replace('.', ',');
-        String username = cfg.getString("discord.webhook.username", "AutoPix");
+        BigDecimal total = order.getTotal() != null
+                ? order.getTotal().setScale(2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        String formattedPrice = total.toPlainString().replace('.', ',');
+        String username = cfg.getString("discord.webhook.username", "BetterAutoPix");
         String title = applyPlaceholders(
                 cfg.getString("discord.webhook.titulo", "Pagamento PIX Aprovado!"),
                 order, formattedPrice);
@@ -44,7 +53,7 @@ public final class DiscordNotifier {
                 order, formattedPrice);
         int color = cfg.getInt("discord.webhook.cor", 3066993);
 
-        Runnable task = () -> sendWebhookPayload(plugin, webhookUrl, username, title, description, color);
+        Runnable task = () -> sendWebhookPayload(plugin, order.getId(), webhookUrl, username, title, description, color);
         if (Bukkit.getServer() != null && plugin.isEnabled()) {
             Bukkit.getScheduler().runTaskAsynchronously(plugin, task);
         } else {
@@ -71,7 +80,21 @@ public final class DiscordNotifier {
         return root.toJSONString();
     }
 
-    private static void sendWebhookPayload(AutoPix plugin, String webhookUrl, String username,
+    public static String redactWebhookUrl(String message, String webhookUrl) {
+        if (message == null || message.isEmpty()) {
+            return "";
+        }
+        String sanitized = message;
+        if (webhookUrl != null && !webhookUrl.isEmpty()) {
+            sanitized = sanitized.replace(webhookUrl, "https://discord.com/api/webhooks/[REDACTED]");
+        }
+        sanitized = DISCORD_WEBHOOK_URL_PATTERN.matcher(sanitized)
+                .replaceAll("https://discord.com/api/webhooks/[REDACTED]");
+        sanitized = sanitized.replaceAll("Bearer\\s+\\S+", "Bearer [REDACTED]");
+        return sanitized;
+    }
+
+    private static void sendWebhookPayload(AutoPix plugin, int orderId, String webhookUrl, String username,
                                            String title, String description, int color) {
         HttpURLConnection connection = null;
         try {
@@ -82,7 +105,7 @@ public final class DiscordNotifier {
             connection.setReadTimeout(8000);
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            connection.setRequestProperty("User-Agent", "AutoPix-Neon/1.1");
+            connection.setRequestProperty("User-Agent", "BetterAutoPix/1.1");
 
             byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
             try (OutputStream out = connection.getOutputStream()) {
@@ -91,11 +114,14 @@ public final class DiscordNotifier {
             }
 
             int status = connection.getResponseCode();
-            if (status < 200 || status >= 300) {
-                plugin.getLogger().warning("Webhook Discord retornou HTTP " + status + " ao notificar pedido #" + title);
+            if ((status < 200 || status >= 300) && plugin != null && plugin.getLogger() != null) {
+                plugin.getLogger().warning("Webhook Discord retornou HTTP " + status + " ao notificar pedido #" + orderId);
             }
         } catch (Exception exception) {
-            plugin.getLogger().warning("Nao foi possivel enviar notificacao ao Discord Webhook: " + exception.getMessage());
+            if (plugin != null && plugin.getLogger() != null) {
+                String safeError = redactWebhookUrl(exception.getMessage(), webhookUrl);
+                plugin.getLogger().warning("Nao foi possivel enviar notificacao ao Discord Webhook: " + safeError);
+            }
         } finally {
             if (connection != null) {
                 connection.disconnect();

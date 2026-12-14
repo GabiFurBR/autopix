@@ -32,10 +32,17 @@ public final class CartImpl implements Cart {
         }
         this.subtotal = sub.setScale(2, RoundingMode.HALF_UP);
 
+        BigDecimal minTotal = new BigDecimal("0.01");
         if (this.discountPercent > 0 && this.subtotal.compareTo(BigDecimal.ZERO) > 0) {
-            this.discount = this.subtotal.multiply(BigDecimal.valueOf(this.discountPercent))
+            BigDecimal rawDiscount = this.subtotal.multiply(BigDecimal.valueOf(this.discountPercent))
                     .divide(BigDecimal.valueOf(100L), 2, RoundingMode.HALF_UP);
-            this.total = this.subtotal.subtract(this.discount).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal rawTotal = this.subtotal.subtract(rawDiscount).setScale(2, RoundingMode.HALF_UP);
+            if (this.subtotal.compareTo(minTotal) >= 0 && rawTotal.compareTo(minTotal) < 0) {
+                rawTotal = minTotal;
+                rawDiscount = this.subtotal.subtract(rawTotal).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+            }
+            this.discount = rawDiscount;
+            this.total = rawTotal;
         } else {
             this.discount = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
             this.total = this.subtotal;

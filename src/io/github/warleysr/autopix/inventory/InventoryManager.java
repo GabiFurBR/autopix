@@ -1,6 +1,8 @@
 package io.github.warleysr.autopix.inventory;
 
 import java.awt.image.BufferedImage;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.time.Instant;
@@ -20,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
@@ -31,6 +34,8 @@ import org.bukkit.inventory.meta.BookMeta;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.inventory.meta.MapMeta;
 import org.bukkit.inventory.meta.SkullMeta;
+import org.bukkit.persistence.PersistentDataContainer;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.profile.PlayerProfile;
 import org.bukkit.profile.PlayerTextures;
 import org.json.simple.JSONObject;
@@ -40,6 +45,7 @@ import io.github.warleysr.autopix.AutoPix;
 import io.github.warleysr.autopix.MSG;
 import io.github.warleysr.autopix.OrderManager;
 import io.github.warleysr.autopix.SoundManager;
+import io.github.warleysr.autopix.api.OrderStatus;
 import io.github.warleysr.autopix.domain.Order;
 import io.github.warleysr.autopix.domain.OrderProduct;
 import io.github.warleysr.autopix.domain.CartItem;
@@ -60,7 +66,6 @@ public class InventoryManager {
     private static volatile int confirmSlot = 26;
     private static volatile int discountSlot = 13;
     private static volatile int summarySlot = 4;
-    private static volatile int historyButtonSlot = -1;
     private static volatile ItemStack cancelTemplate;
     private static volatile ItemStack confirmTemplate;
     private static volatile ItemStack discountTemplate;
@@ -69,6 +74,7 @@ public class InventoryManager {
 
     private static final Map<String, Map<Integer, OrderProduct>> PRODUCTS = new ConcurrentHashMap<>();
     private static final Map<String, Integer> CART_BUTTON_SLOTS = new ConcurrentHashMap<>();
+    private static final Map<String, Integer> HISTORY_BUTTON_SLOTS = new ConcurrentHashMap<>();
     private static final DateTimeFormatter MAP_DATE_FORMAT =
             DateTimeFormatter.ofPattern("dd/MM/yyyy '\u00e0s' HH:mm").withZone(ZoneId.systemDefault());
     private static final DateTimeFormatter SHORT_DATE_FORMAT =
@@ -79,7 +85,7 @@ public class InventoryManager {
         MENUS_TITLES.clear();
         PRODUCTS.clear();
         CART_BUTTON_SLOTS.clear();
-        historyButtonSlot = -1;
+        HISTORY_BUTTON_SLOTS.clear();
 
         FileConfiguration cfg = ap.getConfig();
         ConfigurationSection menuSection = cfg.getConfigurationSection("menu");
@@ -108,7 +114,8 @@ public class InventoryManager {
                 if (prodSection != null) {
                     for (String product : prodSection.getKeys(false)) {
                         String prodPath = menuPath + ".produtos." + product;
-                        float price = OrderManager.roundPrice(cfg.getDouble(prodPath + ".preco", 0.0));
+                        BigDecimal price = BigDecimal.valueOf(cfg.getDouble(prodPath + ".preco", 0.0))
+                                .setScale(2, RoundingMode.HALF_UP);
                         int slot = cfg.getInt(prodPath + ".icone.slot", 1) - 1;
                         if (slot < 0 || slot >= size) continue;
 
@@ -125,8 +132,8 @@ public class InventoryManager {
                 if (cfg.isConfigurationSection(menuPath + ".historico")) {
                     hSlot = cfg.getInt(menuPath + ".historico.slot", size) - 1;
                     if (hSlot >= 0 && hSlot < size) {
-                        historyButtonSlot = hSlot;
-                        historyButtonTemplate = loadItem(cfg, menuPath + ".historico.icone", 0);
+                        HISTORY_BUTTON_SLOTS.put(menu, hSlot);
+                        historyButtonTemplate = loadItem(cfg, menuPath + ".historico.icone", BigDecimal.ZERO);
                         inv.setItem(hSlot, historyButtonTemplate);
                     }
                 }
@@ -160,9 +167,9 @@ public class InventoryManager {
         discountSlot = clampSlot(cfg.getInt("menu.confirmar.desconto.slot", 14) - 1, confirmMenuSize, 13);
         summarySlot = clampSlot(cfg.getInt("menu.confirmar.resumo.slot", 5) - 1, confirmMenuSize, 4);
 
-        cancelTemplate = loadItem(cfg, "menu.confirmar.cancelar.icone", 0);
-        confirmTemplate = loadItem(cfg, "menu.confirmar.confirmar.icone", 0);
-        discountTemplate = loadItem(cfg, "menu.confirmar.desconto.icone", 0);
+        cancelTemplate = loadItem(cfg, "menu.confirmar.cancelar.icone", BigDecimal.ZERO);
+        confirmTemplate = loadItem(cfg, "menu.confirmar.confirmar.icone", BigDecimal.ZERO);
+        discountTemplate = loadItem(cfg, "menu.confirmar.desconto.icone", BigDecimal.ZERO);
 
         INFO = new ItemStack(Material.WRITTEN_BOOK);
         BookMeta meta = (BookMeta) INFO.getItemMeta();
@@ -178,7 +185,7 @@ public class InventoryManager {
                 }
             }
             meta.setTitle(MSG.colorize(cfg.getString("info.titulo", "&aInfo PIX")));
-            meta.setAuthor(MSG.colorize(cfg.getString("info.autor", "&bAutoPix")));
+            meta.setAuthor(MSG.colorize(cfg.getString("info.autor", "&bBetterAutoPix")));
             INFO.setItemMeta(meta);
         }
     }
@@ -198,15 +205,39 @@ public class InventoryManager {
     }
 
     public static void openConfirmation(Player p) {
-        openConfirmation(p, null, null, null, 0);
+        openConfirmation(p, null, -1, null, null, null, 0);
     }
 
     public static void openConfirmation(Player p, OrderProduct product, Float finalPrice,
                                         String appliedCoupon, int discountPercent) {
+        BigDecimal decPrice = finalPrice != null && Float.isFinite(finalPrice)
+                ? new BigDecimal(Float.toString(finalPrice)).setScale(2, RoundingMode.HALF_UP)
+                : null;
+        openConfirmation(p, null, -1, product, decPrice, appliedCoupon, discountPercent);
+    }
+
+    public static void openConfirmation(Player p, String sourceMenu, int sourceSlot,
+                                        OrderProduct product, BigDecimal finalPrice,
+                                        String appliedCoupon, int discountPercent) {
         if (p == null) return;
+
+        BigDecimal minTotal = new BigDecimal("0.01");
+        BigDecimal effectivePrice;
+        if (finalPrice != null) {
+            effectivePrice = finalPrice.setScale(2, RoundingMode.HALF_UP);
+            if (product != null && product.getPriceDecimal().compareTo(minTotal) >= 0
+                    && effectivePrice.compareTo(minTotal) < 0) {
+                effectivePrice = minTotal;
+            }
+        } else if (product != null) {
+            effectivePrice = product.getPriceDecimal();
+        } else {
+            effectivePrice = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        }
 
         AutoPixInventoryHolder holder = new AutoPixInventoryHolder(
                 AutoPixInventoryHolder.MenuType.CONFIRM, "confirmar", p.getName());
+        holder.setConfirmationSnapshot(sourceMenu, sourceSlot, product, effectivePrice, appliedCoupon, discountPercent);
         Inventory inv = Bukkit.createInventory(holder, confirmMenuSize, confirmTitle);
         holder.setInventory(inv);
 
@@ -223,9 +254,6 @@ public class InventoryManager {
             inv.setItem(discountSlot, buildDiscountButton(discountTemplate.clone(), appliedCoupon, discountPercent));
         }
         if (confirmTemplate != null && confirmSlot >= 0 && confirmSlot < confirmMenuSize) {
-            float effectivePrice = finalPrice != null
-                    ? finalPrice
-                    : (product != null ? product.getPrice() : 0.0f);
             inv.setItem(confirmSlot, buildConfirmButton(confirmTemplate.clone(), product, effectivePrice));
         }
 
@@ -235,7 +263,6 @@ public class InventoryManager {
                 targetSummarySlot = 4;
             }
             if (targetSummarySlot >= 0 && targetSummarySlot < confirmMenuSize) {
-                float effectivePrice = finalPrice != null ? finalPrice : product.getPrice();
                 inv.setItem(targetSummarySlot, buildProductSummaryItem(product, effectivePrice, appliedCoupon, discountPercent));
             }
         }
@@ -266,7 +293,7 @@ public class InventoryManager {
                 Inventory inv = Bukkit.createInventory(holder, 36, historyTitle);
                 holder.setInventory(inv);
 
-                populateHistoryInventory(plugin, inv, p, orders, pixDataMap);
+                populateHistoryInventory(plugin, holder, inv, p, orders, pixDataMap);
                 p.openInventory(inv);
             });
         });
@@ -297,16 +324,19 @@ public class InventoryManager {
                     if (!p.isOnline()) return;
                     Inventory currentTop = p.getOpenInventory().getTopInventory();
                     if (currentTop != null && currentTop.getHolder() == apHolder) {
-                        populateHistoryInventory(plugin, currentTop, p, orders, pixDataMap);
+                        populateHistoryInventory(plugin, apHolder, currentTop, p, orders, pixDataMap);
                     }
                 });
             });
         }
     }
 
-    private static void populateHistoryInventory(AutoPix plugin, Inventory inv, Player p,
-                                                 List<Order> orders, Map<Integer, PixData> pixDataMap) {
+    private static void populateHistoryInventory(AutoPix plugin, AutoPixInventoryHolder holder, Inventory inv,
+                                                 Player p, List<Order> orders, Map<Integer, PixData> pixDataMap) {
         inv.clear();
+        if (holder != null) {
+            holder.clearHistoryOrderIds();
+        }
         ItemStack borderPane = createFillerPane("BLACK_STAINED_GLASS_PANE");
         for (int i = 27; i < 36; i++) {
             inv.setItem(i, borderPane);
@@ -317,11 +347,11 @@ public class InventoryManager {
         inv.setItem(27, backBtn);
 
         int approvedCount = 0;
-        double totalSpent = 0.0;
+        BigDecimal totalSpent = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
         for (Order ord : orders) {
             if (ord.isValidated()) {
                 approvedCount++;
-                totalSpent += ord.getPrice();
+                totalSpent = totalSpent.add(ord.getTotal());
             }
         }
 
@@ -367,7 +397,7 @@ public class InventoryManager {
             String statusBadge;
             List<String> lore = new ArrayList<>();
             lore.add("\u00a77Produto: \u00a7f" + ord.getProduct());
-            lore.add("\u00a77Valor: \u00a7aR$ " + formatPrice(ord.getPrice()));
+            lore.add("\u00a77Valor: \u00a7aR$ " + formatPrice(ord.getTotal()));
             lore.add("\u00a77Data: \u00a7f" + SHORT_DATE_FORMAT.format(Instant.ofEpochMilli(ord.getCreated().getTime())));
 
             switch (status) {
@@ -411,12 +441,21 @@ public class InventoryManager {
 
             ItemStack orderIcon = createSimpleItem(iconMat,
                     "\u00a7bPedido \u00a7f#" + ord.getId() + " \u00a78- " + statusBadge, lore);
+            if (holder != null) {
+                holder.setHistoryOrderId(slot, ord.getId());
+            }
             inv.setItem(slot++, orderIcon);
         }
     }
 
     public static String resolveOrderStatus(Order ord, PixData pd, boolean automaticMode, int maxMinutes) {
         if (ord.isValidated()) return "approved";
+        if (ord.getStatus() == OrderStatus.CANCELLED || ord.getStatus() == OrderStatus.EXPIRED) {
+            return "cancelled";
+        }
+        if (ord.getStatus() == OrderStatus.FAILED || ord.getStatus() == OrderStatus.REFUNDED) {
+            return "rejected";
+        }
         if (automaticMode && pd != null && pd.getStatus() != null) {
             if ("pending".equalsIgnoreCase(pd.getStatus())) {
                 long diff = Math.max(0L, System.currentTimeMillis() - ord.getCreated().getTime());
@@ -426,6 +465,9 @@ public class InventoryManager {
             }
             return pd.getStatus().toLowerCase(Locale.ROOT);
         }
+        if (pd != null && pd.getStatus() != null && !"pending".equalsIgnoreCase(pd.getStatus())) {
+            return pd.getStatus().toLowerCase(Locale.ROOT);
+        }
         long diff = Math.max(0L, System.currentTimeMillis() - ord.getCreated().getTime());
         if (TimeUnit.MILLISECONDS.toMinutes(diff) >= maxMinutes) {
             return "cancelled";
@@ -433,7 +475,7 @@ public class InventoryManager {
         return "pending";
     }
 
-    private static ItemStack buildProductSummaryItem(OrderProduct product, float finalPrice,
+    private static ItemStack buildProductSummaryItem(OrderProduct product, BigDecimal finalPrice,
                                                      String appliedCoupon, int discountPercent) {
         ItemStack base = product.getIcon() != null ? product.getIcon().clone() : new ItemStack(Material.DIAMOND);
         ItemMeta meta = base.getItemMeta();
@@ -442,7 +484,7 @@ public class InventoryManager {
             List<String> lore = new ArrayList<>();
             lore.add("\u00a77Produto: \u00a7f" + product.getProduct());
             if (appliedCoupon != null && discountPercent > 0) {
-                lore.add("\u00a77Pre\u00e7o original: \u00a7c\u00a7mR$ " + formatPrice(product.getPrice()));
+                lore.add("\u00a77Pre\u00e7o original: \u00a7c\u00a7mR$ " + formatPrice(product.getPriceDecimal()));
                 lore.add("\u00a77Cupom aplicado: \u00a7b" + appliedCoupon + " \u00a7a(-" + discountPercent + "%)");
                 lore.add("\u00a77Valor final PIX: \u00a7a\u00a7lR$ " + formatPrice(finalPrice));
             } else {
@@ -471,7 +513,7 @@ public class InventoryManager {
         return item;
     }
 
-    private static ItemStack buildConfirmButton(ItemStack item, OrderProduct product, float finalPrice) {
+    private static ItemStack buildConfirmButton(ItemStack item, OrderProduct product, BigDecimal finalPrice) {
         ItemMeta meta = item.getItemMeta();
         if (meta != null && product != null) {
             List<String> lore = meta.hasLore() ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
@@ -484,7 +526,6 @@ public class InventoryManager {
         return item;
     }
 
-    @SuppressWarnings("deprecation")
     public static void openInfo(Player p) {
         if (p == null || INFO == null) return;
         SoundManager.play(p, SoundManager.OPEN_MENU);
@@ -492,8 +533,8 @@ public class InventoryManager {
             Player.class.getMethod("openBook", ItemStack.class);
             p.openBook(INFO);
         } catch (NoSuchMethodException e) {
-            if (p.getInventory().getItemInHand().getType() == Material.AIR) {
-                p.getInventory().setItemInHand(INFO);
+            if (p.getInventory().getItemInMainHand().getType() == Material.AIR) {
+                p.getInventory().setItemInMainHand(INFO);
             } else {
                 MSG.sendMessage(p, "mao-vazia");
             }
@@ -530,7 +571,18 @@ public class InventoryManager {
     }
 
     public static int getHistoryButtonSlot() {
-        return historyButtonSlot;
+        return getHistoryButtonSlot("principal");
+    }
+
+    public static int getHistoryButtonSlot(String menu) {
+        if (menu == null) return -1;
+        Integer configured = HISTORY_BUTTON_SLOTS.get(menu.toLowerCase(Locale.ROOT));
+        return configured != null ? configured : -1;
+    }
+
+    public static boolean isHistoryButton(String menu, int slot) {
+        int configured = getHistoryButtonSlot(menu);
+        return configured >= 0 && configured == slot;
     }
 
     public static boolean isCartButton(String menu, int slot) {
@@ -571,8 +623,8 @@ public class InventoryManager {
                             ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
                     lore.add(" ");
                     lore.add("§7Quantidade: §f" + cartItem.getQuantity());
-                    lore.add("§7Valor unitário: §fR$ " + formatPrice(cartItem.getUnitPrice()));
-                    lore.add("§7Subtotal: §aR$ " + formatPrice(cartItem.getLineTotal()));
+                    lore.add("§7Valor unitário: §fR$ " + formatPrice(cartItem.getUnitPriceDecimal()));
+                    lore.add("§7Subtotal: §aR$ " + formatPrice(cartItem.getLineTotalDecimal()));
                     lore.add(" ");
                     lore.add("§aClique esquerdo: §f+1");
                     lore.add("§eClique direito: §f-1");
@@ -594,12 +646,12 @@ public class InventoryManager {
                 Collections.singletonList("§7Remove todos os itens.")));
         List<String> totalLore = new ArrayList<>();
         totalLore.add("§7Itens: §f" + CartManager.getItemCount(p));
-        totalLore.add("§7Subtotal: §fR$ " + formatPrice(CartManager.getSubtotal(p).doubleValue()));
+        totalLore.add("§7Subtotal: §fR$ " + formatPrice(CartManager.getSubtotal(p)));
         if (CartManager.getDiscountPercent(p) > 0) {
             totalLore.add("§7Cupom: §a" + CartManager.getCouponName(p)
                     + " (-" + CartManager.getDiscountPercent(p) + "%)");
         }
-        totalLore.add("§7Total: §a§lR$ " + formatPrice(CartManager.getTotal(p).doubleValue()));
+        totalLore.add("§7Total: §a§lR$ " + formatPrice(CartManager.getTotal(p)));
         inv.setItem(50, createSimpleItem(Material.GOLD_INGOT, "§6§lResumo da compra", totalLore));
         inv.setItem(53, createSimpleItem(Material.EMERALD_BLOCK, "§a§lFinalizar compra",
                 Arrays.asList("§7Gerar um único PIX para", "§7todos os itens do carrinho.", " ",
@@ -628,7 +680,7 @@ public class InventoryManager {
     }
 
     @SuppressWarnings("deprecation")
-    private static ItemStack loadItem(FileConfiguration fc, String path, float price) {
+    private static ItemStack loadItem(FileConfiguration fc, String path, BigDecimal price) {
         String rawMat = fc.getString(path + ".material", "STONE");
         int data = fc.getInt(path + ".data", 0);
         Material material = resolveMaterial(rawMat, data);
@@ -821,7 +873,7 @@ public class InventoryManager {
         List<OrderItem> savedItems = OrderManager.getOrderItems(order.getId());
         OrderProduct op = savedItems.isEmpty()
                 ? getProductByOrder(order)
-                : new OrderProduct(order.getProduct(), order.getPrice(), null,
+                : new OrderProduct(order.getProduct(), order.getTotal(), null,
                         Collections.emptyList(), Collections.emptyList());
         if (op == null) return;
 
@@ -843,13 +895,28 @@ public class InventoryManager {
         });
     }
 
+    private static NamespacedKey getPaymentMapKey(AutoPix ap) {
+        return (ap != null)
+                ? new NamespacedKey(ap, "payment_map")
+                : new NamespacedKey("betterautopix", "payment_map");
+    }
+
     public static boolean isPaymentMap(ItemStack item) {
-        return item != null && item.hasItemMeta() && item.getItemMeta().hasDisplayName()
-                && item.getItemMeta().getDisplayName().equals(mapTitle);
+        if (item == null || !item.hasItemMeta()) return false;
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) return false;
+        PersistentDataContainer pdc = meta.getPersistentDataContainer();
+        if (pdc.has(getPaymentMapKey(AutoPix.getInstance()), PersistentDataType.BYTE)
+                || pdc.has(new NamespacedKey("betterautopix", "payment_map"), PersistentDataType.BYTE)) {
+            return true;
+        }
+        return meta.hasDisplayName() && meta.getDisplayName().equals(mapTitle);
     }
 
     public static void updateMapMeta(AutoPix ap, MapMeta meta, Player p, OrderProduct op) {
+        if (meta == null) return;
         meta.setDisplayName(mapTitle);
+        meta.getPersistentDataContainer().set(getPaymentMapKey(ap), PersistentDataType.BYTE, (byte) 1);
 
         List<String> lore = new ArrayList<>();
         if (op != null && ap != null) {
@@ -858,7 +925,7 @@ public class InventoryManager {
                 lore.add(MSG.colorize(line)
                         .replace("{jogador}", p.getName())
                         .replace("{produto}", op.getProduct())
-                        .replace("{preco}", formatPrice(op.getPrice()))
+                        .replace("{preco}", formatPrice(op.getPriceDecimal()))
                         .replace("{data}", formattedDate));
             }
         }
@@ -888,8 +955,13 @@ public class InventoryManager {
         return slot;
     }
 
+    private static String formatPrice(BigDecimal price) {
+        BigDecimal normalized = (price != null ? price : BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+        return String.format(Locale.ROOT, "%.2f", normalized).replace('.', ',');
+    }
+
     private static String formatPrice(double price) {
-        return String.format(Locale.ROOT, "%.2f", price).replace('.', ',');
+        return formatPrice(BigDecimal.valueOf(price));
     }
 
     private static void applyCustomHead(ItemStack head, String base64Texture) {

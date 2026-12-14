@@ -61,15 +61,43 @@ import io.github.warleysr.autopix.qrcode.PixGenerator;
  */
 public final class SubscriptionManager {
 
-    private static final Map<String, Object> SUBSCRIPTION_LOCKS = new ConcurrentHashMap<>();
+    private static final int MAX_SUBSCRIPTION_LOCKS = 4096;
+    private static final ConcurrentHashMap<String, SubscriptionLock> SUBSCRIPTION_LOCKS = new ConcurrentHashMap<>();
     private static final long DEFAULT_INVOICE_EXPIRATION_MINUTES = 30L;
     private static final long DEFAULT_GRACE_PERIOD_DAYS = 3L;
+
+    private static final class SubscriptionLock {
+        int activeUsers;
+    }
 
     private SubscriptionManager() {
     }
 
-    private static Object lockFor(String key) {
-        return SUBSCRIPTION_LOCKS.computeIfAbsent(key, ignored -> new Object());
+    private static SubscriptionLock acquireLock(String key) {
+        return SUBSCRIPTION_LOCKS.compute(key, (k, existing) -> {
+            SubscriptionLock lock = existing != null ? existing : new SubscriptionLock();
+            lock.activeUsers++;
+            return lock;
+        });
+    }
+
+    private static void releaseLock(String key) {
+        SUBSCRIPTION_LOCKS.computeIfPresent(key, (k, existing) -> {
+            existing.activeUsers = Math.max(0, existing.activeUsers - 1);
+            if (existing.activeUsers <= 0 && SUBSCRIPTION_LOCKS.size() > MAX_SUBSCRIPTION_LOCKS) {
+                return null;
+            }
+            return existing;
+        });
+        if (SUBSCRIPTION_LOCKS.size() > MAX_SUBSCRIPTION_LOCKS) {
+            for (String candidateKey : SUBSCRIPTION_LOCKS.keySet()) {
+                if (SUBSCRIPTION_LOCKS.size() <= MAX_SUBSCRIPTION_LOCKS) {
+                    break;
+                }
+                SUBSCRIPTION_LOCKS.computeIfPresent(candidateKey, (k, lock) ->
+                        lock.activeUsers <= 0 ? null : lock);
+            }
+        }
     }
 
     public static SubscriptionResult createSubscription(UUID uuid, String productId, String planId) {
@@ -108,7 +136,9 @@ public final class SubscriptionManager {
         String frequency = resolveFrequencyLabel(duration);
 
         String playerLockKey = "create:" + uuid + ":" + product.getId().toLowerCase(Locale.ROOT) + ":" + offer.getId().toLowerCase(Locale.ROOT);
-        synchronized (lockFor(playerLockKey)) {
+        SubscriptionLock playerLock = acquireLock(playerLockKey);
+        try {
+        synchronized (playerLock) {
             String subscriptionId = "sub_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
             String invoiceId = "inv_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
             Instant now = Instant.now();
@@ -129,6 +159,7 @@ public final class SubscriptionManager {
                     null, dueDate, pixData, Collections.singletonList(subItem),
                     "sub_order_" + subscriptionId + "_cycle_1");
             if (order == null) {
+                cancelOrphanCharge(pixData);
                 return SubscriptionResult.failure("Erro ao registrar o pedido da assinatura no banco de dados.");
             }
 
@@ -206,9 +237,13 @@ public final class SubscriptionManager {
                     connection.setAutoCommit(true);
                 }
             } catch (SQLException ex) {
+                cleanupOrphanSubscriptionOrder(order, pixData, "subscription_insert_failed");
                 logError("Erro ao criar assinatura no banco", ex);
-                return SubscriptionResult.failure("Erro de banco de dados ao criar assinatura: " + ex.getMessage());
+                return SubscriptionResult.failure("Erro de banco de dados ao criar assinatura: " + OrderManager.redactSensitive(ex.getMessage()));
             }
+        }
+        } finally {
+            releaseLock(playerLockKey);
         }
     }
 
@@ -223,7 +258,10 @@ public final class SubscriptionManager {
         }
         String normSubId = subscriptionId.trim();
 
-        synchronized (lockFor("renew:" + normSubId)) {
+        String renewLockKey = "renew:" + normSubId;
+        SubscriptionLock renewLock = acquireLock(renewLockKey);
+        try {
+        synchronized (renewLock) {
             Subscription sub = getSubscription(normSubId);
             if (sub == null) {
                 return SubscriptionResult.failure("Assinatura não encontrada.");
@@ -367,6 +405,7 @@ public final class SubscriptionManager {
                     playerName, sub.getPlayerUuid(), summary, amount, amount, BigDecimal.ZERO,
                     null, dueDate, pixData, Collections.singletonList(renewalItem), orderIdempotencyKey);
             if (order == null) {
+                cancelOrphanCharge(pixData);
                 return SubscriptionResult.failure("Erro ao criar pedido de renovação no banco de dados.");
             }
 
@@ -432,8 +471,9 @@ public final class SubscriptionManager {
                     connection.setAutoCommit(true);
                 }
             } catch (SQLException ex) {
+                cleanupOrphanSubscriptionOrder(order, pixData, "subscription_renewal_insert_failed");
                 logError("Erro ao gerar fatura de renovação da assinatura #" + normSubId, ex);
-                return SubscriptionResult.failure("Já existe fatura para este ciclo ou ocorreu erro de banco: " + ex.getMessage());
+                return SubscriptionResult.failure("Já existe fatura para este ciclo ou ocorreu erro de banco: " + OrderManager.redactSensitive(ex.getMessage()));
             }
 
             SubscriptionInvoice invoice = new SubscriptionInvoice(
@@ -444,6 +484,9 @@ public final class SubscriptionManager {
             return SubscriptionResult.success(
                     currentSub, invoice, order, payment,
                     "Cobrança de renovação gerada com status PENDENTE. O período será estendido após o pagamento.");
+        }
+        } finally {
+            releaseLock(renewLockKey);
         }
     }
 
@@ -515,7 +558,10 @@ public final class SubscriptionManager {
         String normTxId = transactionId.trim();
         BigDecimal normalizedPaid = paidAmount.setScale(2, RoundingMode.HALF_UP);
 
-        synchronized (lockFor("confirm:" + normSubId)) {
+        String confirmLockKey = "confirm:" + normSubId;
+        SubscriptionLock confirmLock = acquireLock(confirmLockKey);
+        try {
+        synchronized (confirmLock) {
             SubscriptionInvoice invoice = getInvoice(normInvId);
             if (invoice == null || !normSubId.equals(invoice.getSubscriptionId())) {
                 return SubscriptionResult.failure("Fatura não encontrada para a assinatura informada.");
@@ -552,6 +598,9 @@ public final class SubscriptionManager {
 
             return activateOrExtendSubscriptionForInvoice(normSubId, invoice, normTxId);
         }
+        } finally {
+            releaseLock(confirmLockKey);
+        }
     }
 
     /**
@@ -586,7 +635,10 @@ public final class SubscriptionManager {
         String normInvId = invoiceId.trim();
         String normInvoiceStatus = normalizeInvoiceFailureStatus(failureStatus);
 
-        synchronized (lockFor("confirm:" + normSubId)) {
+        String failureLockKey = "confirm:" + normSubId;
+        SubscriptionLock failureLock = acquireLock(failureLockKey);
+        try {
+        synchronized (failureLock) {
             Subscription sub = getSubscription(normSubId);
             SubscriptionInvoice invoice = getInvoice(normInvId);
             if (sub == null || invoice == null) {
@@ -650,6 +702,9 @@ public final class SubscriptionManager {
             return SubscriptionResult.success(updatedSub, updatedInv, null, null,
                     "Falha de pagamento registrada. Assinatura em estado " + nextSubStatus.name() + ".");
         }
+        } finally {
+            releaseLock(failureLockKey);
+        }
     }
 
     /**
@@ -663,7 +718,7 @@ public final class SubscriptionManager {
                 + "INNER JOIN autopix_subscriptions s ON s.subscription_id = i.subscription_id "
                 + "INNER JOIN autopix_orders o ON o.id = i.order_id "
                 + "WHERE i.status = 'PENDING' AND i.order_id IS NOT NULL "
-                + "AND s.status <> 'CANCELLED' AND o.status IN ('PAID', 'DELIVERED');";
+                + "AND s.status <> 'CANCELLED' AND UPPER(o.status) IN ('PAID', 'DELIVERING', 'DELIVERED');";
         try (Connection connection = OrderManager.getConnection();
              PreparedStatement stmt = connection.prepareStatement(sql);
              ResultSet rs = stmt.executeQuery()) {
@@ -834,10 +889,12 @@ public final class SubscriptionManager {
         SubscriptionInvoice invoice = getInvoiceByOrderId(orderId);
         if (invoice != null && "PENDING".equalsIgnoreCase(invoice.getStatus())) {
             String effectiveStatus = failureStatus;
-            if (effectiveStatus != null && reason != null) {
+            if (reason != null && !reason.trim().isEmpty()) {
                 String upperReason = reason.trim().toUpperCase(Locale.ROOT);
-                if (upperReason.equals("CANCELLED") || upperReason.equals("EXPIRED")
-                        || upperReason.equals("REJECTED") || upperReason.endsWith("_MISMATCH")) {
+                if (effectiveStatus == null || effectiveStatus.trim().isEmpty()
+                        || upperReason.equals("CANCELLED") || upperReason.equals("EXPIRED")
+                        || upperReason.equals("REJECTED") || upperReason.equals("FAILED")
+                        || upperReason.endsWith("_MISMATCH")) {
                     effectiveStatus = reason;
                 }
             }
@@ -1119,7 +1176,7 @@ public final class SubscriptionManager {
         }
 
         String pixKey = AutoPix.getPixKey() != null ? AutoPix.getPixKey() : "autopix@servidor.com";
-        String pixName = AutoPix.getPixName() != null ? AutoPix.getPixName() : "AutoPix";
+        String pixName = AutoPix.getPixName() != null ? AutoPix.getPixName() : "BetterAutoPix";
         String qr;
         try {
             qr = PixGenerator.generatePayload(pixKey, pixName, summary, price);
@@ -1317,10 +1374,48 @@ public final class SubscriptionManager {
         return start.plus(30, ChronoUnit.DAYS);
     }
 
+    private static void cleanupOrphanSubscriptionOrder(Order order, PixData pixData, String reason) {
+        if (order != null) {
+            boolean cancelled = false;
+            try {
+                cancelled = OrderManager.cancelOrder(order.getId(), reason);
+            } catch (Exception ignored) {
+            }
+            if (!cancelled) {
+                OrderManager.updateOrderStatusIfUnpaid(order.getId(), OrderStatus.CANCELLED);
+                if (pixData != null) {
+                    OrderManager.cancelPendingPixData(pixData);
+                }
+            }
+        } else {
+            cancelOrphanCharge(pixData);
+        }
+    }
+
+    private static void cancelOrphanCharge(PixData pixData) {
+        if (pixData == null || pixData.getPaymentId() == null) return;
+        String paymentId = pixData.getPaymentId();
+        if (paymentId.startsWith("sub_pay_") || paymentId.startsWith("manual_")) return;
+        AutoPix plugin = AutoPix.getInstance();
+        boolean automatic = plugin == null || plugin.getConfig() == null
+                || plugin.getConfig().getBoolean("automatico.ativado", true);
+        if (automatic && (plugin != null || MercadoPagoAPI.hasCancellationOverride())) {
+            try {
+                MercadoPagoAPI.cancelPayment(plugin, paymentId);
+            } catch (Exception ex) {
+                AutoPix instance = AutoPix.getInstance();
+                if (instance != null) {
+                    instance.getLogger().warning("Falha ao cancelar cobranca orfa de assinatura #" + paymentId
+                            + ": " + OrderManager.redactSensitive(ex.getMessage()));
+                }
+            }
+        }
+    }
+
     private static void logError(String context, SQLException ex) {
         AutoPix plugin = AutoPix.getInstance();
         if (plugin != null) {
-            plugin.getLogger().warning(context + ": " + ex.getMessage());
+            plugin.getLogger().warning(context + ": " + OrderManager.redactSensitive(ex.getMessage()));
         }
     }
 }

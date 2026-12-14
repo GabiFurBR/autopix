@@ -1,12 +1,14 @@
 package io.github.warleysr.autopix.mercadopago;
 
-import java.net.HttpURLConnection;
-import java.net.URI;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
+import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
@@ -16,14 +18,15 @@ import io.github.warleysr.autopix.AutoPix;
 import io.github.warleysr.autopix.MSG;
 import io.github.warleysr.autopix.OrderManager;
 import io.github.warleysr.autopix.SoundManager;
+import io.github.warleysr.autopix.api.OrderStatus;
 import io.github.warleysr.autopix.domain.Order;
-import io.github.warleysr.autopix.domain.OrderProduct;
 import io.github.warleysr.autopix.domain.OrderItem;
+import io.github.warleysr.autopix.domain.OrderProduct;
+import io.github.warleysr.autopix.domain.PixData;
 import io.github.warleysr.autopix.inventory.InventoryManager;
 
 public class MPValidator {
 
-    private static final String API_URL = "https://api.mercadopago.com/v1/payments/search";
     private static final int PAGE_SIZE = 50;
     private static final int MAX_SEARCH_OFFSET = 10000;
 
@@ -31,64 +34,77 @@ public class MPValidator {
 
     public static void validateTransaction(AutoPix ap, String txid, Player p) {
         if (ap == null || txid == null || p == null) return;
+        validateTransactionForPlayer(ap, txid, p.getUniqueId(), p.getName(), p);
+    }
+
+    public static boolean validateTransactionForPlayer(AutoPix ap, String txid, UUID playerUuid,
+                                                      String playerName, Player onlinePlayer) {
+        if (ap == null || txid == null || (playerUuid == null && playerName == null)) return false;
         String normalizedTxId = txid.trim();
         String normalizedLookupId = normalizedTxId.toUpperCase(Locale.ROOT);
 
         if (!VALIDATING_TXIDS.add(normalizedLookupId)) {
-            MSG.sendMessage(p, "processando-pedido");
-            return;
+            if (onlinePlayer != null) {
+                MSG.sendMessage(onlinePlayer, "processando-pedido");
+            }
+            return false;
         }
 
         try {
             OrderManager.TransactionCheck check = OrderManager.checkTransactionStatus(normalizedTxId);
             if (check == OrderManager.TransactionCheck.ALREADY_VALIDATED) {
-                MSG.sendMessage(p, "ja-validado");
-                SoundManager.play(p, SoundManager.PAYMENT_REJECTED);
-                return;
+                if (onlinePlayer != null) {
+                    MSG.sendMessage(onlinePlayer, "ja-validado");
+                    SoundManager.play(onlinePlayer, SoundManager.PAYMENT_REJECTED);
+                }
+                return false;
             }
             if (check == OrderManager.TransactionCheck.DB_ERROR) {
-                MSG.sendMessage(p, "erro-validar");
-                SoundManager.play(p, SoundManager.CONNECTION_ERROR);
-                return;
+                if (onlinePlayer != null) {
+                    MSG.sendMessage(onlinePlayer, "erro-validar");
+                    SoundManager.play(onlinePlayer, SoundManager.CONNECTION_ERROR);
+                }
+                return false;
             }
 
-            List<Order> orders = OrderManager.getOrders(p.getName());
-            if (orders.isEmpty()) {
-                MSG.sendMessage(p, "pix-nao-validado");
-                SoundManager.play(p, SoundManager.PAYMENT_REJECTED);
-                return;
+            String token = MercadoPagoAPI.resolveValidToken(ap);
+            if (token == null) {
+                if (onlinePlayer != null) {
+                    MSG.sendMessage(onlinePlayer, "erro-validar");
+                    SoundManager.play(onlinePlayer, SoundManager.CONNECTION_ERROR);
+                }
+                return false;
             }
+
+            List<Order> orders = OrderManager.getOrdersByPlayer(playerUuid, playerName);
+            if (orders.isEmpty()) {
+                if (onlinePlayer != null) {
+                    MSG.sendMessage(onlinePlayer, "pix-nao-validado");
+                    SoundManager.play(onlinePlayer, SoundManager.PAYMENT_REJECTED);
+                }
+                return false;
+            }
+
+            String searchBaseUrl = MercadoPagoAPI.getApiBaseUrl() + "/search";
 
             // Mercado Pago returns up to 50 payments per page. Continue through
             // subsequent pages instead of silently ignoring older valid PIX payments.
             for (int offset = 0; offset <= MAX_SEARCH_OFFSET; offset += PAGE_SIZE) {
-                HttpURLConnection connection = null;
-                int statusCode;
-                String responseBody;
-
-                try {
-                    String url = API_URL + "?sort=date_created&criteria=desc&limit="
-                            + PAGE_SIZE + "&offset=" + offset;
-                    connection = (HttpURLConnection) URI.create(url).toURL().openConnection();
-                    connection.setRequestMethod("GET");
-                    connection.setConnectTimeout(8000);
-                    connection.setReadTimeout(10000);
-                    connection.setRequestProperty("Accept", "application/json");
-                    connection.setRequestProperty("Authorization",
-                            "Bearer " + ap.getConfig().getString("token-mp", "").trim());
-
-                    statusCode = connection.getResponseCode();
-                    responseBody = MercadoPagoAPI.readBody(connection, statusCode);
-                } finally {
-                    if (connection != null) connection.disconnect();
-                }
+                String url = searchBaseUrl + "?sort=date_created&criteria=desc&limit="
+                        + PAGE_SIZE + "&offset=" + offset;
+                MercadoPagoAPI.HttpResult httpResult = MercadoPagoAPI.executeGetWithRetry(url, token, 8000, 10000);
+                int statusCode = httpResult.getStatusCode();
+                String responseBody = httpResult.getBody();
 
                 if (statusCode != 200) {
                     ap.getLogger().warning("Falha ao buscar transacoes no Mercado Pago (HTTP "
-                            + statusCode + "): " + MercadoPagoAPI.extractSafeErrorSummary(responseBody));
-                    MSG.sendMessage(p, "erro-validar");
-                    SoundManager.play(p, SoundManager.CONNECTION_ERROR);
-                    return;
+                            + statusCode + "): "
+                            + OrderManager.redactSensitive(MercadoPagoAPI.extractSafeErrorSummary(responseBody)));
+                    if (onlinePlayer != null) {
+                        MSG.sendMessage(onlinePlayer, "erro-validar");
+                        SoundManager.play(onlinePlayer, SoundManager.CONNECTION_ERROR);
+                    }
+                    return false;
                 }
 
                 JSONObject json = (JSONObject) new JSONParser().parse(responseBody);
@@ -103,6 +119,12 @@ public class MPValidator {
                             ? String.valueOf(paymentJson.get("status")) : "";
                     if (!"approved".equalsIgnoreCase(status)) continue;
 
+                    Object currencyObj = paymentJson.get("currency_id");
+                    if (currencyObj != null && !String.valueOf(currencyObj).trim().isEmpty()
+                            && !"BRL".equalsIgnoreCase(String.valueOf(currencyObj).trim())) {
+                        continue;
+                    }
+
                     JSONObject details = (JSONObject) paymentJson.get("transaction_details");
                     if (details == null || details.get("transaction_id") == null) continue;
 
@@ -113,21 +135,52 @@ public class MPValidator {
                     if (!extractedTxId.equalsIgnoreCase(normalizedLookupId)) continue;
 
                     Object paidObj = details.get("total_paid_amount");
-                    if (!(paidObj instanceof Number)) continue;
-                    double paid = ((Number) paidObj).doubleValue();
+                    if (paidObj == null) {
+                        paidObj = paymentJson.get("transaction_amount");
+                    }
+                    if (paidObj == null) continue;
+
+                    BigDecimal paidDecimal;
+                    try {
+                        BigDecimal rawPaid = new BigDecimal(String.valueOf(paidObj).trim());
+                        if (rawPaid.compareTo(new BigDecimal("0.01")) < 0
+                                || rawPaid.stripTrailingZeros().scale() > 2) {
+                            continue;
+                        }
+                        paidDecimal = rawPaid.setScale(2, RoundingMode.HALF_UP);
+                    } catch (NumberFormatException ignored) {
+                        continue;
+                    }
+
                     String paymentId = paymentJson.get("id") != null
                             ? String.valueOf(paymentJson.get("id")) : null;
 
                     for (Order order : orders) {
                         if (order.isValidated()) continue;
-                        // Automatic PIX orders already have a Mercado Pago payment ID;
-                        // manual QR orders are the ones without a pix_data row.
-                        if (OrderManager.getPixData(order) != null) continue;
+                        OrderStatus orderStatus = order.getStatus();
+                        if (orderStatus != null
+                                && orderStatus != OrderStatus.CREATED
+                                && orderStatus != OrderStatus.PENDING
+                                && orderStatus != OrderStatus.PAYMENT_PENDING) {
+                            continue;
+                        }
+
+                        // Manual orders either have no pix_data row or use a synthetic manual_ payment_id.
+                        PixData pd = OrderManager.getPixData(order);
+                        if (pd != null && (pd.getPaymentId() == null || !pd.getPaymentId().startsWith("manual_"))) {
+                            continue;
+                        }
+
                         List<OrderItem> orderItems = OrderManager.getOrderItems(order.getId());
-                        OrderProduct op = orderItems.isEmpty()
-                                ? InventoryManager.getProductByOrder(order) : null;
+                        OrderProduct op = (orderItems.isEmpty() && Bukkit.getServer() != null)
+                                ? InventoryManager.getProductByOrder(order)
+                                : null;
                         if (orderItems.isEmpty() && op == null) continue;
-                        if (OrderManager.toCents(order.getPrice()) != OrderManager.toCents(paid)) continue;
+
+                        BigDecimal expectedTotal = order.getTotal() != null
+                                ? order.getTotal().setScale(2, RoundingMode.HALF_UP)
+                                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+                        if (expectedTotal.compareTo(paidDecimal) != 0) continue;
 
                         if (OrderManager.approveManualOrder(order, normalizedTxId)) {
                             if (orderItems.isEmpty()) {
@@ -137,24 +190,35 @@ public class MPValidator {
                                 OrderManager.deliverApprovedOrderOnMainThread(
                                         ap, order, orderItems, paymentId, normalizedTxId);
                             }
+                            return true;
                         } else {
-                            MSG.sendMessage(p, "erro-validar");
-                            SoundManager.play(p, SoundManager.CONNECTION_ERROR);
+                            if (onlinePlayer != null) {
+                                MSG.sendMessage(onlinePlayer, "erro-validar");
+                                SoundManager.play(onlinePlayer, SoundManager.CONNECTION_ERROR);
+                            }
+                            return false;
                         }
-                        return;
                     }
                 }
 
                 if (results.size() < PAGE_SIZE) break;
             }
 
-            MSG.sendMessage(p, "pix-nao-validado");
-            SoundManager.play(p, SoundManager.PAYMENT_REJECTED);
+            if (onlinePlayer != null) {
+                MSG.sendMessage(onlinePlayer, "pix-nao-validado");
+                SoundManager.play(onlinePlayer, SoundManager.PAYMENT_REJECTED);
+            }
+            return false;
 
         } catch (Exception e) {
-            ap.getLogger().warning("Erro na validacao manual do PIX para " + p.getName() + ": " + e.getMessage());
-            MSG.sendMessage(p, "erro-validar");
-            SoundManager.play(p, SoundManager.CONNECTION_ERROR);
+            ap.getLogger().warning("Erro na validacao manual do PIX para "
+                    + (playerName != null ? playerName : String.valueOf(playerUuid))
+                    + ": " + OrderManager.redactSensitive(e.getMessage()));
+            if (onlinePlayer != null) {
+                MSG.sendMessage(onlinePlayer, "erro-validar");
+                SoundManager.play(onlinePlayer, SoundManager.CONNECTION_ERROR);
+            }
+            return false;
         } finally {
             VALIDATING_TXIDS.remove(normalizedLookupId);
         }

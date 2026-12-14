@@ -20,6 +20,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -54,6 +55,28 @@ public class OrderManager {
         NOT_VALIDATED,
         ALREADY_VALIDATED,
         DB_ERROR
+    }
+
+    public enum ReconciliationOutcome {
+        PROCESSED,
+        PERMANENTLY_REJECTED,
+        TRANSIENT_FAILURE
+    }
+
+    private static final Pattern BEARER_PATTERN = Pattern.compile("(?i)(Bearer\\s+)[A-Za-z0-9._~+/-]+=*");
+    private static final Pattern DISCORD_WEBHOOK_PATTERN = Pattern.compile("(?i)https://(?:ptb\\.|canary\\.)?discord(?:app)?\\.com/api/webhooks/[^\\s\"'<>]+");
+    private static final Pattern URI_CREDENTIAL_PATTERN = Pattern.compile("(?i)((?:jdbc:)?(?:postgresql|postgres|mysql)://[^:@/\\s]+:)[^@/\\s]+(@)");
+    private static final Pattern APP_USR_PATTERN = Pattern.compile("APP_USR-[A-Za-z0-9_-]+");
+    private static final Pattern NPG_PATTERN = Pattern.compile("npg_[A-Za-z0-9_-]+");
+
+    public static String redactSensitive(String message) {
+        if (message == null) return null;
+        String sanitized = BEARER_PATTERN.matcher(message).replaceAll("$1***");
+        sanitized = DISCORD_WEBHOOK_PATTERN.matcher(sanitized).replaceAll("https://discord.com/api/webhooks/***");
+        sanitized = URI_CREDENTIAL_PATTERN.matcher(sanitized).replaceAll("$1***$2");
+        sanitized = APP_USR_PATTERN.matcher(sanitized).replaceAll("APP_USR-***");
+        sanitized = NPG_PATTERN.matcher(sanitized).replaceAll("npg_***");
+        return sanitized;
     }
 
     private static volatile HikariDataSource dataSource;
@@ -94,14 +117,15 @@ public class OrderManager {
         }
 
         HikariConfig hikari = new HikariConfig();
-        hikari.setPoolName("AutoPix-" + type);
+        hikari.setPoolName("BetterAutoPix-" + type);
         hikari.setAutoCommit(true);
 
         long connectionTimeout = clamp(cfg.getLong("database.pool.connection-timeout", 10000L), 1000L, 60000L);
         hikari.setConnectionTimeout(connectionTimeout);
         hikari.setValidationTimeout(Math.min(5000L, Math.max(1000L, connectionTimeout - 100L)));
         hikari.setIdleTimeout(clamp(cfg.getLong("database.pool.idle-timeout", 60000L), 10000L, 600000L));
-        hikari.setMaxLifetime(clamp(cfg.getLong("database.pool.max-lifetime", 300000L), 30000L, 1800000L));
+        long maxLifetime = clamp(cfg.getLong("database.pool.max-lifetime", 300000L), 30000L, 1800000L);
+        hikari.setMaxLifetime(maxLifetime);
         hikari.setInitializationFailTimeout(connectionTimeout);
 
         int defaultPoolSize = type.equals("sqlite") ? 1 : 3;
@@ -119,8 +143,9 @@ public class OrderManager {
             String password = required(cfg, "database.pass");
             int port = cfg.getInt("database.port", 5432);
             String sslMode = cfg.getString("database.sslmode", "require").trim().toLowerCase(Locale.ROOT);
-            if (!sslMode.equals("require") && !sslMode.equals("verify-ca") && !sslMode.equals("verify-full")) {
-                throw new SQLException("database.sslmode deve ser require, verify-ca ou verify-full.");
+            if (!sslMode.equals("disable") && !sslMode.equals("allow") && !sslMode.equals("prefer")
+                    && !sslMode.equals("require") && !sslMode.equals("verify-ca") && !sslMode.equals("verify-full")) {
+                throw new SQLException("database.sslmode deve ser disable, allow, prefer, require, verify-ca ou verify-full.");
             }
 
             String channelBinding = cfg.getString("database.channel-binding", "require").trim().toLowerCase(Locale.ROOT);
@@ -134,11 +159,14 @@ public class OrderManager {
             hikari.setPassword(password);
             hikari.addDataSourceProperty("sslmode", sslMode);
             hikari.addDataSourceProperty("channelBinding", channelBinding);
-            hikari.addDataSourceProperty("ApplicationName", "AutoPix");
+            hikari.addDataSourceProperty("ApplicationName", "BetterAutoPix");
             hikari.addDataSourceProperty("loginTimeout", "15");
             hikari.addDataSourceProperty("socketTimeout", "30");
             hikari.addDataSourceProperty("tcpKeepAlive", "true");
             hikari.addDataSourceProperty("reWriteBatchedInserts", "true");
+            if (maxLifetime > 65000L) {
+                hikari.setKeepaliveTime(60000L);
+            }
         } else if (type.equals("mysql")) {
             normalizedType = "mysql";
             String host = required(cfg, "database.host");
@@ -161,27 +189,35 @@ public class OrderManager {
             }
             File flatFile = new File(ap.getDataFolder(), "autopix.db");
             hikari.setDriverClassName("org.sqlite.JDBC");
-            hikari.setJdbcUrl("jdbc:sqlite:" + flatFile.getAbsolutePath());
+            hikari.setJdbcUrl("jdbc:sqlite:" + flatFile.getAbsolutePath()
+                    + "?journal_mode=WAL&foreign_keys=ON&busy_timeout=5000");
+            hikari.addDataSourceProperty("journal_mode", "WAL");
+            hikari.addDataSourceProperty("foreign_keys", "true");
+            hikari.addDataSourceProperty("busy_timeout", "5000");
             hikari.setMaximumPoolSize(1);
             hikari.setMinimumIdle(0);
             hikari.setConnectionTestQuery("SELECT 1");
-            hikari.setConnectionInitSql("PRAGMA busy_timeout = 5000;");
         }
 
         SQLException lastException = null;
-        int maxAttempts = normalizedType.equals("postgresql") ? 2 : 1;
+        int maxAttempts = normalizedType.equals("postgresql") ? 4 : 1;
+        long[] backoffMs = {1500L, 2500L, 4000L};
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (SHUTTING_DOWN.get()) {
+                break;
+            }
             try {
                 initializePool(hikari, normalizedType);
                 ap.getLogger().info("Banco de dados conectado (" + normalizedType + ") e migracoes verificadas.");
                 return true;
             } catch (SQLException ex) {
                 lastException = ex;
-                if (attempt < maxAttempts) {
+                if (attempt < maxAttempts && !SHUTTING_DOWN.get() && !Thread.currentThread().isInterrupted()) {
+                    long delayMs = backoffMs[Math.min(attempt - 1, backoffMs.length - 1)];
                     ap.getLogger().info("Aguardando reativacao do banco PostgreSQL/Neon (tentativa "
                             + attempt + "/" + maxAttempts + ")...");
                     try {
-                        Thread.sleep(1500L);
+                        Thread.sleep(delayMs);
                     } catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                         break;
@@ -320,7 +356,7 @@ public class OrderManager {
         }
         HikariDataSource source = dataSource;
         if (source == null || source.isClosed()) {
-            throw new SQLException("O pool de conexoes do AutoPix nao esta inicializado.");
+            throw new SQLException("O pool de conexoes do BetterAutoPix nao esta inicializado.");
         }
         return source.getConnection();
     }
@@ -713,39 +749,242 @@ public class OrderManager {
         return orders;
     }
 
-    public static boolean updateOrderStatus(int orderId, OrderStatus status) {
-        if (status == null) return false;
-        String sql = "UPDATE autopix_orders SET status = ? WHERE id = ?;";
+    public static List<Order> getOrdersByPlayer(UUID playerUuid, String playerName) {
+        List<Order> orders = new ArrayList<>();
+        String normalizedName = (playerName != null && !playerName.trim().isEmpty())
+                ? playerName.trim().toLowerCase(Locale.ROOT)
+                : null;
+        if (playerUuid == null && normalizedName == null) {
+            return orders;
+        }
+        String sql;
+        if (playerUuid != null && normalizedName != null) {
+            sql = "SELECT * FROM autopix_orders WHERE player_uuid = ? OR LOWER(player) = ? ORDER BY created DESC, id DESC;";
+        } else if (playerUuid != null) {
+            sql = "SELECT * FROM autopix_orders WHERE player_uuid = ? ORDER BY created DESC, id DESC;";
+        } else {
+            sql = "SELECT * FROM autopix_orders WHERE LOWER(player) = ? ORDER BY created DESC, id DESC;";
+        }
         try (Connection connection = getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, status.name());
-            statement.setInt(2, orderId);
-            return statement.executeUpdate() > 0;
+            if (playerUuid != null && normalizedName != null) {
+                statement.setString(1, playerUuid.toString());
+                statement.setString(2, normalizedName);
+            } else if (playerUuid != null) {
+                statement.setString(1, playerUuid.toString());
+            } else {
+                statement.setString(1, normalizedName);
+            }
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) orders.add(readOrder(result));
+            }
+        } catch (SQLException exception) {
+            logSqlError("Erro ao listar pedidos do jogador "
+                    + (normalizedName != null ? normalizedName : String.valueOf(playerUuid)), exception);
+        }
+        return orders;
+    }
+
+    public static boolean updateOrderStatus(int orderId, OrderStatus status) {
+        if (status == null) return false;
+        String selectSql = "SELECT status, pix FROM autopix_orders WHERE id = ?;";
+        try (Connection connection = getConnection()) {
+            OrderStatus currentStatus = null;
+            String existingPix = null;
+            try (PreparedStatement sel = connection.prepareStatement(selectSql)) {
+                sel.setInt(1, orderId);
+                try (ResultSet rs = sel.executeQuery()) {
+                    if (!rs.next()) {
+                        return false;
+                    }
+                    existingPix = rs.getString("pix");
+                    String rawStatus = rs.getString("status");
+                    if (rawStatus != null && !rawStatus.trim().isEmpty()) {
+                        try {
+                            currentStatus = OrderStatus.valueOf(rawStatus.trim().toUpperCase(Locale.ROOT));
+                        } catch (IllegalArgumentException ignored) {
+                            currentStatus = existingPix != null ? OrderStatus.PAID : OrderStatus.PENDING;
+                        }
+                    } else {
+                        currentStatus = existingPix != null ? OrderStatus.PAID : OrderStatus.PENDING;
+                    }
+                }
+            }
+
+            if (currentStatus == status) {
+                return true;
+            }
+            if (!isValidStatusTransition(currentStatus, status)) {
+                return false;
+            }
+
+            boolean requiresUnpaid = status == OrderStatus.CANCELLED
+                    || status == OrderStatus.EXPIRED
+                    || status == OrderStatus.FAILED;
+            if (requiresUnpaid && existingPix != null) {
+                return false;
+            }
+
+            String sql = requiresUnpaid
+                    ? "UPDATE autopix_orders SET status = ?, updated_at = ? WHERE id = ? AND pix IS NULL AND UPPER(COALESCE(status, 'PENDING')) = ?;"
+                    : "UPDATE autopix_orders SET status = ?, updated_at = ? WHERE id = ? AND UPPER(COALESCE(status, 'PENDING')) = ?;";
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, status.name());
+                statement.setTimestamp(2, Timestamp.from(Instant.now()));
+                statement.setInt(3, orderId);
+                statement.setString(4, currentStatus.name());
+                return statement.executeUpdate() == 1;
+            }
         } catch (SQLException exception) {
             logSqlError("Erro ao atualizar status do pedido #" + orderId, exception);
             return false;
         }
     }
 
+    private static boolean isValidStatusTransition(OrderStatus from, OrderStatus to) {
+        if (from == null || to == null) return false;
+        switch (from) {
+            case CREATED:
+                return to == OrderStatus.PENDING || to == OrderStatus.PAYMENT_PENDING
+                        || to == OrderStatus.PAID || to == OrderStatus.CANCELLED
+                        || to == OrderStatus.EXPIRED || to == OrderStatus.FAILED;
+            case PENDING:
+                return to == OrderStatus.PAYMENT_PENDING || to == OrderStatus.PAID
+                        || to == OrderStatus.CANCELLED || to == OrderStatus.EXPIRED
+                        || to == OrderStatus.FAILED;
+            case PAYMENT_PENDING:
+                return to == OrderStatus.PAID || to == OrderStatus.CANCELLED
+                        || to == OrderStatus.EXPIRED || to == OrderStatus.FAILED;
+            case PAID:
+                return to == OrderStatus.DELIVERING || to == OrderStatus.DELIVERED
+                        || to == OrderStatus.NEEDS_REVIEW || to == OrderStatus.DELIVERY_FAILED
+                        || to == OrderStatus.REFUNDED;
+            case DELIVERING:
+                return to == OrderStatus.DELIVERED || to == OrderStatus.NEEDS_REVIEW
+                        || to == OrderStatus.DELIVERY_FAILED || to == OrderStatus.REFUNDED;
+            case DELIVERY_FAILED:
+                return to == OrderStatus.DELIVERING || to == OrderStatus.DELIVERED
+                        || to == OrderStatus.NEEDS_REVIEW || to == OrderStatus.REFUNDED;
+            case NEEDS_REVIEW:
+                return to == OrderStatus.DELIVERED || to == OrderStatus.REFUNDED;
+            case DELIVERED:
+                return to == OrderStatus.REFUNDED;
+            case REFUNDED:
+            case CANCELLED:
+            case EXPIRED:
+            case FAILED:
+            default:
+                return false;
+        }
+    }
+
+    public static boolean cancelOrder(int orderId) {
+        return cancelOrder(orderId, "manual");
+    }
+
     public static boolean cancelOrder(int orderId, String reason) {
-        String sql = "UPDATE autopix_orders SET status = 'CANCELLED', cancelled_at = CURRENT_TIMESTAMP WHERE id = ? AND pix IS NULL;";
-        boolean updated;
-        try (Connection connection = getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setInt(1, orderId);
-            updated = statement.executeUpdate() > 0;
+        Order order = getOrderById(orderId);
+        if (order == null || order.isValidated()) {
+            return false;
+        }
+        OrderStatus currentStatus = order.getStatus();
+        if (currentStatus != null
+                && currentStatus != OrderStatus.CREATED
+                && currentStatus != OrderStatus.PENDING
+                && currentStatus != OrderStatus.PAYMENT_PENDING) {
+            return false;
+        }
+
+        PixData pd = getPixData(order);
+        AutoPix ap = AutoPix.getInstance();
+        boolean automaticMode = ap == null || ap.getConfig() == null
+                || ap.getConfig().getBoolean("automatico.ativado", true);
+        boolean isPendingPix = pd != null && pd.isPending() && pd.getPaymentId() != null;
+        boolean isRealMpCharge = isPendingPix
+                && !pd.getPaymentId().startsWith("manual_")
+                && !pd.getPaymentId().startsWith("sub_pay_");
+        boolean hasRemoteContext = (ap != null) || MercadoPagoAPI.hasCancellationOverride();
+
+        if (isRealMpCharge && automaticMode && hasRemoteContext) {
+            PaymentInfo currentInfo = MercadoPagoAPI.getPayment(ap, pd.getPaymentId());
+            if (currentInfo != null && currentInfo.getStatus() != null) {
+                String mpStatus = currentInfo.getStatus().trim().toLowerCase(Locale.ROOT);
+                if ("approved".equals(mpStatus)) {
+                    reconcilePixData(ap, pd);
+                    return false;
+                }
+            }
+            if (currentInfo == null || !"cancelled".equalsIgnoreCase(currentInfo.getStatus())) {
+                boolean cancelledRemote;
+                try {
+                    cancelledRemote = MercadoPagoAPI.cancelPayment(ap, pd.getPaymentId());
+                } catch (Exception ex) {
+                    if (ap != null) {
+                        ap.getLogger().warning("Erro ao cancelar pagamento #" + pd.getPaymentId()
+                                + " do pedido #" + orderId + " no Mercado Pago: "
+                                + redactSensitive(ex.getMessage()));
+                    }
+                    return false;
+                }
+                if (!cancelledRemote) {
+                    PaymentInfo recheck = MercadoPagoAPI.getPayment(ap, pd.getPaymentId());
+                    if (recheck != null && "approved".equalsIgnoreCase(recheck.getStatus())) {
+                        reconcilePixData(ap, pd);
+                        return false;
+                    }
+                    if (recheck == null || !"cancelled".equalsIgnoreCase(recheck.getStatus())) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        Timestamp now = Timestamp.from(Instant.now());
+        String updateOrderSql = "UPDATE autopix_orders SET status = 'CANCELLED', cancelled_at = ?, updated_at = ? "
+                + "WHERE id = ? AND pix IS NULL "
+                + "AND (status IS NULL OR UPPER(status) IN ('CREATED', 'PENDING', 'PAYMENT_PENDING'));";
+        String updatePixSql = "UPDATE autopix_pix_data SET status = 'cancelled' WHERE order_id = ? AND LOWER(status) = 'pending';";
+        String updatePaymentsSql = "UPDATE autopix_payments SET status = 'CANCELLED', updated_at = ? "
+                + "WHERE order_id = ? AND UPPER(status) = 'PENDING';";
+
+        try (Connection connection = getConnection()) {
+            connection.setAutoCommit(false);
+            try (PreparedStatement orderStmt = connection.prepareStatement(updateOrderSql);
+                 PreparedStatement pixStmt = connection.prepareStatement(updatePixSql);
+                 PreparedStatement payStmt = connection.prepareStatement(updatePaymentsSql)) {
+                orderStmt.setTimestamp(1, now);
+                orderStmt.setTimestamp(2, now);
+                orderStmt.setInt(3, orderId);
+                if (orderStmt.executeUpdate() != 1) {
+                    connection.rollback();
+                    return false;
+                }
+
+                pixStmt.setInt(1, orderId);
+                pixStmt.executeUpdate();
+
+                payStmt.setTimestamp(1, now);
+                payStmt.setInt(2, orderId);
+                payStmt.executeUpdate();
+
+                connection.commit();
+            } catch (SQLException exception) {
+                connection.rollback();
+                throw exception;
+            } finally {
+                connection.setAutoCommit(true);
+            }
         } catch (SQLException exception) {
             logSqlError("Erro ao cancelar pedido #" + orderId, exception);
             return false;
         }
-        if (updated) {
-            Order order = getOrderById(orderId);
-            if (order != null) {
-                PixData pd = getPixData(order);
-                if (pd != null) cancelPendingPixData(pd);
-            }
+
+        if (pd != null && pd.isPending()) {
+            pd.setStatus("cancelled");
         }
-        return updated;
+        SubscriptionManager.onOrderPaymentFailed(
+                orderId, "CANCELLED", reason != null && !reason.trim().isEmpty() ? reason : "cancelled");
+        return true;
     }
 
     public static Order readOrder(ResultSet result) throws SQLException {
@@ -884,9 +1123,11 @@ public class OrderManager {
         if (order == null || transactionId == null || transactionId.trim().isEmpty()) {
             return false;
         }
-        String updateOrder = "UPDATE autopix_orders SET pix = ?, status = 'PAID', paid_at = CURRENT_TIMESTAMP WHERE id = ? AND pix IS NULL;";
-        String updatePayment = "UPDATE autopix_pix_data SET status = 'approved' WHERE order_id = ? AND status = 'pending';";
-        String updatePaymentRecord = "UPDATE autopix_payments SET status = 'PAID', paid_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE order_id = ?;";
+        Timestamp now = Timestamp.from(Instant.now());
+        String updateOrder = "UPDATE autopix_orders SET pix = ?, status = 'PAID', paid_at = COALESCE(paid_at, ?), updated_at = ? "
+                + "WHERE id = ? AND pix IS NULL AND (status IS NULL OR UPPER(status) IN ('CREATED', 'PENDING', 'PAYMENT_PENDING'));";
+        String updatePayment = "UPDATE autopix_pix_data SET status = 'approved' WHERE order_id = ? AND LOWER(status) = 'pending';";
+        String updatePaymentRecord = "UPDATE autopix_payments SET status = 'PAID', paid_at = COALESCE(paid_at, ?), updated_at = ? WHERE order_id = ?;";
 
         try (Connection connection = getConnection()) {
             connection.setAutoCommit(false);
@@ -894,7 +1135,9 @@ public class OrderManager {
                  PreparedStatement paymentStatement = connection.prepareStatement(updatePayment);
                  PreparedStatement paymentRecordStatement = connection.prepareStatement(updatePaymentRecord)) {
                 orderStatement.setString(1, transactionId.trim());
-                orderStatement.setInt(2, order.getId());
+                orderStatement.setTimestamp(2, now);
+                orderStatement.setTimestamp(3, now);
+                orderStatement.setInt(4, order.getId());
                 if (orderStatement.executeUpdate() != 1) {
                     connection.rollback();
                     return false;
@@ -903,7 +1146,9 @@ public class OrderManager {
                 paymentStatement.setInt(1, order.getId());
                 paymentStatement.executeUpdate();
 
-                paymentRecordStatement.setInt(1, order.getId());
+                paymentRecordStatement.setTimestamp(1, now);
+                paymentRecordStatement.setTimestamp(2, now);
+                paymentRecordStatement.setInt(3, order.getId());
                 paymentRecordStatement.executeUpdate();
 
                 List<OrderItem> orderItems = getOrderItems(connection, order.getId());
@@ -933,9 +1178,11 @@ public class OrderManager {
         if (pixData == null || order == null || transactionId == null || transactionId.trim().isEmpty()) {
             return false;
         }
-        String updateOrder = "UPDATE autopix_orders SET pix = ?, status = 'PAID', paid_at = CURRENT_TIMESTAMP WHERE id = ? AND pix IS NULL;";
-        String updatePayment = "UPDATE autopix_pix_data SET status = 'approved' WHERE payment_id = ? AND status = 'pending';";
-        String updatePaymentRecord = "UPDATE autopix_payments SET status = 'PAID', paid_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE payment_id = ? OR order_id = ?;";
+        Timestamp now = Timestamp.from(Instant.now());
+        String updateOrder = "UPDATE autopix_orders SET pix = ?, status = 'PAID', paid_at = COALESCE(paid_at, ?), updated_at = ? "
+                + "WHERE id = ? AND pix IS NULL AND (status IS NULL OR UPPER(status) IN ('CREATED', 'PENDING', 'PAYMENT_PENDING'));";
+        String updatePayment = "UPDATE autopix_pix_data SET status = 'approved' WHERE payment_id = ? AND LOWER(status) = 'pending';";
+        String updatePaymentRecord = "UPDATE autopix_payments SET status = 'PAID', paid_at = COALESCE(paid_at, ?), updated_at = ? WHERE payment_id = ? OR order_id = ?;";
 
         try (Connection connection = getConnection()) {
             connection.setAutoCommit(false);
@@ -943,7 +1190,9 @@ public class OrderManager {
                  PreparedStatement paymentStatement = connection.prepareStatement(updatePayment);
                  PreparedStatement paymentRecordStatement = connection.prepareStatement(updatePaymentRecord)) {
                 orderStatement.setString(1, transactionId.trim());
-                orderStatement.setInt(2, order.getId());
+                orderStatement.setTimestamp(2, now);
+                orderStatement.setTimestamp(3, now);
+                orderStatement.setInt(4, order.getId());
                 if (orderStatement.executeUpdate() != 1) {
                     connection.rollback();
                     return false;
@@ -955,8 +1204,10 @@ public class OrderManager {
                     return false;
                 }
 
-                paymentRecordStatement.setString(1, pixData.getPaymentId());
-                paymentRecordStatement.setInt(2, order.getId());
+                paymentRecordStatement.setTimestamp(1, now);
+                paymentRecordStatement.setTimestamp(2, now);
+                paymentRecordStatement.setString(3, pixData.getPaymentId());
+                paymentRecordStatement.setInt(4, order.getId());
                 paymentRecordStatement.executeUpdate();
 
                 List<OrderItem> orderItems = getOrderItems(connection, order.getId());
@@ -1078,7 +1329,7 @@ public class OrderManager {
     }
 
     public static Payment getPaymentByOrderId(int orderId) {
-        String sql = "SELECT * FROM autopix_payments WHERE order_id = ?;";
+        String sql = "SELECT * FROM autopix_payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1;";
         try (Connection connection = getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setInt(1, orderId);
@@ -1109,31 +1360,45 @@ public class OrderManager {
      * and executing state transitions / outbox queuing regardless of whether the player is online.
      */
     public static boolean reconcilePaymentById(AutoPix ap, String paymentId) {
+        return reconcilePaymentDetailed(ap, paymentId) == ReconciliationOutcome.PROCESSED;
+    }
+
+    public static ReconciliationOutcome reconcilePaymentDetailed(AutoPix ap, String paymentId) {
+        if (!isDatabaseReady() || isShuttingDown()) {
+            return ReconciliationOutcome.TRANSIENT_FAILURE;
+        }
         if (paymentId == null || paymentId.trim().isEmpty()) {
-            return false;
+            return ReconciliationOutcome.PERMANENTLY_REJECTED;
         }
         PixData pd = getPixDataByPaymentId(paymentId.trim());
         if (pd == null) {
-            return false;
+            return ReconciliationOutcome.PERMANENTLY_REJECTED;
         }
-        return reconcilePixData(ap, pd);
+        return reconcilePixDataDetailed(ap, pd);
     }
 
     public static boolean reconcilePixData(AutoPix ap, PixData pd) {
-        if (pd == null) return false;
+        return reconcilePixDataDetailed(ap, pd) == ReconciliationOutcome.PROCESSED;
+    }
+
+    public static ReconciliationOutcome reconcilePixDataDetailed(AutoPix ap, PixData pd) {
+        if (!isDatabaseReady() || isShuttingDown()) {
+            return ReconciliationOutcome.TRANSIENT_FAILURE;
+        }
+        if (pd == null) return ReconciliationOutcome.PERMANENTLY_REJECTED;
         Order order = getOrderById(pd.getOrderId());
-        if (order == null) return false;
+        if (order == null) return ReconciliationOutcome.PERMANENTLY_REJECTED;
 
         if (order.isValidated()) {
             if (!"approved".equalsIgnoreCase(pd.getStatus())) {
                 setPixDataStatus(pd, "approved");
             }
-            return true;
+            return ReconciliationOutcome.PROCESSED;
         }
 
         PaymentInfo info = MercadoPagoAPI.getPayment(ap, pd.getPaymentId());
         if (info == null || info.getStatus() == null) {
-            return false;
+            return ReconciliationOutcome.TRANSIENT_FAILURE;
         }
 
         String mpStatus = info.getStatus().trim().toLowerCase(Locale.ROOT);
@@ -1142,16 +1407,19 @@ public class OrderManager {
                 if (setPixDataStatus(pd, mpStatus)) {
                     if ("cancelled".equals(mpStatus)) {
                         updateOrderStatusIfUnpaid(order.getId(), OrderStatus.CANCELLED);
-                        SubscriptionManager.onOrderPaymentFailed(order.getId(), pd.getPaymentId(), mpStatus);
+                        SubscriptionManager.onOrderPaymentFailed(order.getId(), "CANCELLED", mpStatus);
                     } else if ("rejected".equals(mpStatus) || "expired".equals(mpStatus)) {
                         updateOrderStatusIfUnpaid(
                                 order.getId(), "expired".equals(mpStatus) ? OrderStatus.EXPIRED : OrderStatus.FAILED);
-                        SubscriptionManager.onOrderPaymentFailed(order.getId(), pd.getPaymentId(), mpStatus);
+                        SubscriptionManager.onOrderPaymentFailed(
+                                order.getId(), "expired".equals(mpStatus) ? "EXPIRED" : "REJECTED", mpStatus);
                     }
-                    handleNonApprovedStatusTransition(ap, order, pd, mpStatus, info.getPaidAmount());
+                    BigDecimal paidDec = info.getPaidAmountDecimal() != null
+                            ? info.getPaidAmountDecimal() : BigDecimal.ZERO;
+                    handleNonApprovedStatusTransition(ap, order, pd, mpStatus, paidDec.doubleValue());
                 }
             }
-            return true;
+            return ReconciliationOutcome.PROCESSED;
         }
 
         String currency = info.getCurrencyId();
@@ -1161,10 +1429,11 @@ public class OrderManager {
             }
             if (setPixDataStatus(pd, "currency_mismatch")) {
                 updateOrderStatusIfUnpaid(order.getId(), OrderStatus.FAILED);
-                SubscriptionManager.onOrderPaymentFailed(order.getId(), pd.getPaymentId(), "currency_mismatch");
-                handleNonApprovedStatusTransition(ap, order, pd, "currency_mismatch", info.getPaidAmount());
+                SubscriptionManager.onOrderPaymentFailed(order.getId(), "REJECTED", "currency_mismatch");
+                handleNonApprovedStatusTransition(ap, order, pd, "currency_mismatch",
+                        info.getPaidAmountDecimal() != null ? info.getPaidAmountDecimal().doubleValue() : 0.0);
             }
-            return false;
+            return ReconciliationOutcome.PERMANENTLY_REJECTED;
         }
 
         String extRef = info.getExternalReference();
@@ -1194,37 +1463,54 @@ public class OrderManager {
                 }
                 if (setPixDataStatus(pd, "reference_mismatch")) {
                     updateOrderStatusIfUnpaid(order.getId(), OrderStatus.FAILED);
-                    SubscriptionManager.onOrderPaymentFailed(order.getId(), pd.getPaymentId(), "reference_mismatch");
-                    handleNonApprovedStatusTransition(ap, order, pd, "reference_mismatch", info.getPaidAmount());
+                    SubscriptionManager.onOrderPaymentFailed(order.getId(), "REJECTED", "reference_mismatch");
+                    handleNonApprovedStatusTransition(ap, order, pd, "reference_mismatch",
+                            info.getPaidAmountDecimal() != null ? info.getPaidAmountDecimal().doubleValue() : 0.0);
                 }
-                return false;
+                return ReconciliationOutcome.PERMANENTLY_REJECTED;
             }
         }
 
-        if (toCents(order.getTotal()) != toCents(info.getPaidAmountDecimal())) {
+        BigDecimal expectedTotal = order.getTotal() != null
+                ? order.getTotal().setScale(2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        BigDecimal paidTotal = info.getPaidAmountDecimal() != null
+                ? info.getPaidAmountDecimal().setScale(2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        if (expectedTotal.compareTo(paidTotal) != 0) {
             if (ap != null) {
                 ap.getLogger().warning("Pagamento aprovado com valor divergente. Pedido #" + order.getId()
-                        + " (esperado R$" + String.format(Locale.ROOT, "%.2f", order.getPrice())
-                        + ", pago R$" + String.format(Locale.ROOT, "%.2f", info.getPaidAmount())
+                        + " (esperado R$" + expectedTotal.toPlainString()
+                        + ", pago R$" + paidTotal.toPlainString()
                         + ") foi mantido sem entrega; verifique no Mercado Pago.");
             }
             if (setPixDataStatus(pd, "amount_mismatch")) {
                 updateOrderStatusIfUnpaid(order.getId(), OrderStatus.FAILED);
-                SubscriptionManager.onOrderPaymentFailed(order.getId(), pd.getPaymentId(), "amount_mismatch");
-                handleNonApprovedStatusTransition(ap, order, pd, "amount_mismatch", info.getPaidAmount());
+                SubscriptionManager.onOrderPaymentFailed(order.getId(), "REJECTED", "amount_mismatch");
+                handleNonApprovedStatusTransition(ap, order, pd, "amount_mismatch", paidTotal.doubleValue());
             }
-            return false;
+            return ReconciliationOutcome.PERMANENTLY_REJECTED;
         }
 
         if (info.getTransactionId() == null || info.getTransactionId().trim().isEmpty()) {
-            return false;
+            return ReconciliationOutcome.PERMANENTLY_REJECTED;
         }
 
         List<OrderItem> orderItems = getOrderItems(order.getId());
         OrderProduct op = (orderItems.isEmpty() && ap != null) ? InventoryManager.getProductByOrder(order) : null;
 
         if (!approvePayment(pd, order, info.getTransactionId())) {
-            return order.isValidated() || getOrderById(order.getId()).isValidated();
+            Order reloaded = getOrderById(order.getId());
+            if (reloaded != null && reloaded.isValidated()) {
+                return ReconciliationOutcome.PROCESSED;
+            }
+            if (reloaded != null && reloaded.getStatus() != null
+                    && reloaded.getStatus() != OrderStatus.CREATED
+                    && reloaded.getStatus() != OrderStatus.PENDING
+                    && reloaded.getStatus() != OrderStatus.PAYMENT_PENDING) {
+                return ReconciliationOutcome.PERMANENTLY_REJECTED;
+            }
+            return ReconciliationOutcome.TRANSIENT_FAILURE;
         }
 
         if (orderItems.isEmpty() && op != null) {
@@ -1232,18 +1518,23 @@ public class OrderManager {
         } else {
             deliverApprovedOrderOnMainThread(ap, order, orderItems, pd.getPaymentId(), info.getTransactionId());
         }
-        return true;
+        return ReconciliationOutcome.PROCESSED;
     }
 
-    private static void updateOrderStatusIfUnpaid(int orderId, OrderStatus status) {
-        String sql = "UPDATE autopix_orders SET status = ? WHERE id = ? AND pix IS NULL;";
+    public static boolean updateOrderStatusIfUnpaid(int orderId, OrderStatus status) {
+        if (status == null) return false;
+        String sql = "UPDATE autopix_orders SET status = ?, updated_at = ? "
+                + "WHERE id = ? AND pix IS NULL "
+                + "AND (status IS NULL OR UPPER(status) IN ('CREATED', 'PENDING', 'PAYMENT_PENDING'));";
         try (Connection connection = getConnection();
              PreparedStatement stmt = connection.prepareStatement(sql)) {
             stmt.setString(1, status.name());
-            stmt.setInt(2, orderId);
-            stmt.executeUpdate();
+            stmt.setTimestamp(2, Timestamp.from(Instant.now()));
+            stmt.setInt(3, orderId);
+            return stmt.executeUpdate() == 1;
         } catch (SQLException ex) {
             logSqlError("Erro ao atualizar status nao aprovado do pedido #" + orderId, ex);
+            return false;
         }
     }
 
@@ -1333,11 +1624,13 @@ public class OrderManager {
                                                         String paymentId, String transactionId) {
         List<OrderItem> legacyItems = null;
         if (op != null) {
+            BigDecimal opPrice = (op.getPriceDecimal() != null ? op.getPriceDecimal() : BigDecimal.ZERO)
+                    .setScale(2, RoundingMode.HALF_UP);
             legacyItems = List.of(new OrderItem(
                     op.getProduct(), "default", op.getProduct(), null, "legacy",
                     "ONE_TIME", null, "BRL", 1,
-                    BigDecimal.valueOf(roundPrice(op.getPrice())).setScale(2, RoundingMode.HALF_UP),
-                    BigDecimal.valueOf(roundPrice(op.getPrice())).setScale(2, RoundingMode.HALF_UP),
+                    opPrice,
+                    opPrice,
                     "autopix", null, null,
                     op.getPreCommands(), op.getCommands()));
         }
@@ -1355,24 +1648,47 @@ public class OrderManager {
         DeliveryManager.deliverApprovedOrder(ap, order, orderItems, paymentId, transactionId);
     }
 
-    protected static void processOrderExpirations(AutoPix ap) {
+    public static void processOrderExpirations(AutoPix ap) {
         if (!isDatabaseReady() || SHUTTING_DOWN.get()) return;
-        int maxMinutes = Math.max(1, ap.getConfig().getInt("mapa.tempo-pagar", 30));
-        boolean automaticMode = ap.getConfig().getBoolean("automatico.ativado", true);
+        int maxMinutes = (ap != null && ap.getConfig() != null)
+                ? Math.max(1, ap.getConfig().getInt("mapa.tempo-pagar", 30))
+                : 30;
+        boolean automaticMode = ap == null || ap.getConfig() == null
+                || ap.getConfig().getBoolean("automatico.ativado", true);
 
-        for (Map.Entry<String, UUID> entry : ONLINE_PLAYERS.entrySet()) {
-            if (SHUTTING_DOWN.get()) break;
-            UUID playerUuid = entry.getValue();
-            Order order = getLastOrderByCaseInsensitivePlayer(entry.getKey());
-            if (order == null || order.isValidated()) continue;
+        // 1. Keep online players' non-expired pending actionbars and history UI refreshed
+        if (ap != null && ap.isEnabled() && Bukkit.getServer() != null) {
+            Instant uiNow = Instant.now();
+            for (Map.Entry<String, UUID> entry : ONLINE_PLAYERS.entrySet()) {
+                if (SHUTTING_DOWN.get()) break;
+                UUID playerUuid = entry.getValue();
+                Order order = getLastOrderByCaseInsensitivePlayer(entry.getKey());
+                if (order == null || order.isValidated()) continue;
+                OrderStatus status = order.getStatus();
+                if (status != null && status != OrderStatus.CREATED
+                        && status != OrderStatus.PENDING && status != OrderStatus.PAYMENT_PENDING) {
+                    continue;
+                }
 
-            long diffMs = Math.max(0L, System.currentTimeMillis() - order.getCreated().getTime());
-            long elapsedMinutes = TimeUnit.MILLISECONDS.toMinutes(diffMs);
+                boolean isExpired = order.getExpiresAt() != null
+                        ? !order.getExpiresAt().isAfter(uiNow)
+                        : TimeUnit.MILLISECONDS.toMinutes(
+                                Math.max(0L, uiNow.toEpochMilli() - order.getCreated().getTime())) >= maxMinutes;
+                if (isExpired) {
+                    continue;
+                }
 
-            PixData pd = getPixData(order);
-            if (elapsedMinutes < maxMinutes) {
+                PixData pd = getPixData(order);
                 if (pd != null && pd.isPending()) {
-                    long remainingMinutes = Math.max(1L, maxMinutes - elapsedMinutes);
+                    long remainingMinutes;
+                    if (order.getExpiresAt() != null) {
+                        long remSecs = Math.max(1L, order.getExpiresAt().getEpochSecond() - uiNow.getEpochSecond());
+                        remainingMinutes = Math.max(1L, (remSecs + 59L) / 60L);
+                    } else {
+                        long elapsedMinutes = TimeUnit.MILLISECONDS.toMinutes(
+                                Math.max(0L, uiNow.toEpochMilli() - order.getCreated().getTime()));
+                        remainingMinutes = Math.max(1L, maxMinutes - elapsedMinutes);
+                    }
                     Bukkit.getScheduler().runTask(ap, () -> {
                         Player p = Bukkit.getPlayer(playerUuid);
                         if (p != null && p.isOnline()) {
@@ -1385,20 +1701,79 @@ public class OrderManager {
                         }
                     });
                 }
+            }
+        }
+
+        // 2. Expire overdue unpaid orders for BOTH online and offline players using dialect-neutral Timestamp cutoffs
+        Instant now = Instant.now();
+        Timestamp nowTs = Timestamp.from(now);
+        Timestamp cutoffTs = Timestamp.from(now.minusSeconds(maxMinutes * 60L));
+
+        List<Order> expiredOrders = new ArrayList<>();
+        String expiredSql = "SELECT o.* FROM autopix_orders o "
+                + "WHERE o.pix IS NULL "
+                + "AND (o.status IS NULL OR UPPER(o.status) IN ('CREATED', 'PENDING', 'PAYMENT_PENDING')) "
+                + "AND ((o.expires_at IS NOT NULL AND o.expires_at <= ?) "
+                + "  OR (o.expires_at IS NULL AND o.created <= ?)) "
+                + "ORDER BY o.id ASC;";
+        try (Connection connection = getConnection();
+             PreparedStatement stmt = connection.prepareStatement(expiredSql)) {
+            stmt.setTimestamp(1, nowTs);
+            stmt.setTimestamp(2, cutoffTs);
+            try (ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) {
+                    expiredOrders.add(readOrder(rs));
+                }
+            }
+        } catch (SQLException exception) {
+            logSqlError("Erro ao consultar pedidos expirados", exception);
+            return;
+        }
+
+        for (Order order : expiredOrders) {
+            if (SHUTTING_DOWN.get()) break;
+
+            UUID playerUuid = order.getPlayerUuid() != null
+                    ? order.getPlayerUuid()
+                    : getOnlinePlayerUuid(order.getPlayer());
+            PixData pd = getPixData(order);
+
+            if (pd == null) {
+                if (updateOrderStatusIfUnpaid(order.getId(), OrderStatus.EXPIRED)) {
+                    markPaymentsExpired(order.getId());
+                    SubscriptionManager.onOrderPaymentFailed(order.getId(), "EXPIRED", "expired");
+                    refreshStatsCacheAsync(ap);
+                    dispatchExpirationFeedback(ap, order, playerUuid, null, maxMinutes);
+                }
                 continue;
             }
 
-            if (pd == null || !pd.isPending()) {
-                Bukkit.getScheduler().runTask(ap, () -> {
-                    Player p = Bukkit.getPlayer(playerUuid);
-                    if (p != null && p.isOnline()) {
-                        InventoryManager.removeUnpaidMaps(p);
-                    }
-                });
+            if (!pd.isPending()) {
+                String pdStatus = pd.getStatus() != null ? pd.getStatus().trim().toLowerCase(Locale.ROOT) : "";
+                if ("approved".equals(pdStatus)) {
+                    continue;
+                } else if ("cancelled".equals(pdStatus)) {
+                    updateOrderStatusIfUnpaid(order.getId(), OrderStatus.CANCELLED);
+                } else if ("rejected".equals(pdStatus) || pdStatus.endsWith("_mismatch")) {
+                    updateOrderStatusIfUnpaid(order.getId(), OrderStatus.FAILED);
+                } else {
+                    updateOrderStatusIfUnpaid(order.getId(), OrderStatus.EXPIRED);
+                }
+                if (ap != null && ap.isEnabled() && Bukkit.getServer() != null && playerUuid != null) {
+                    Bukkit.getScheduler().runTask(ap, () -> {
+                        Player p = Bukkit.getPlayer(playerUuid);
+                        if (p != null && p.isOnline()) {
+                            InventoryManager.removeUnpaidMaps(p);
+                        }
+                    });
+                }
                 continue;
             }
 
-            if (automaticMode) {
+            boolean isRealMpCharge = pd.getPaymentId() != null
+                    && !pd.getPaymentId().startsWith("manual_")
+                    && !pd.getPaymentId().startsWith("sub_pay_");
+            if (automaticMode && isRealMpCharge) {
                 PaymentInfo currentInfo = MercadoPagoAPI.getPayment(ap, pd.getPaymentId());
                 if (currentInfo == null || currentInfo.getStatus() == null) {
                     continue;
@@ -1410,7 +1785,7 @@ public class OrderManager {
                     continue;
                 }
 
-                if ("cancelled".equals(currentStatus) || "rejected".equals(currentStatus)) {
+                if ("cancelled".equals(currentStatus) || "rejected".equals(currentStatus) || "expired".equals(currentStatus)) {
                     reconcilePixData(ap, pd);
                     continue;
                 }
@@ -1426,8 +1801,10 @@ public class OrderManager {
                         continue;
                     }
                 } catch (Exception exception) {
-                    ap.getLogger().warning("Erro ao cancelar pedido expirado #" + order.getId()
-                            + " no Mercado Pago: " + exception.getMessage());
+                    if (ap != null) {
+                        ap.getLogger().warning("Erro ao cancelar pedido expirado #" + order.getId()
+                                + " no Mercado Pago: " + redactSensitive(exception.getMessage()));
+                    }
                     continue;
                 }
 
@@ -1450,12 +1827,32 @@ public class OrderManager {
                 continue;
             }
             updateOrderStatusIfUnpaid(order.getId(), OrderStatus.EXPIRED);
-            SubscriptionManager.onOrderPaymentFailed(order.getId(), pd.getPaymentId(), "expired");
+            markPaymentsExpired(order.getId());
+            SubscriptionManager.onOrderPaymentFailed(order.getId(), "EXPIRED", "expired");
 
             refreshStatsCacheAsync(ap);
+            dispatchExpirationFeedback(ap, order, playerUuid, pd.getPaymentId(), maxMinutes);
+        }
+    }
 
-            Bukkit.getScheduler().runTask(ap, () -> {
-                Player p = Bukkit.getPlayer(playerUuid);
+    private static void markPaymentsExpired(int orderId) {
+        String sql = "UPDATE autopix_payments SET status = 'EXPIRED', updated_at = ? "
+                + "WHERE order_id = ? AND UPPER(status) IN ('PENDING', 'CANCELLED');";
+        try (Connection connection = getConnection();
+             PreparedStatement stmt = connection.prepareStatement(sql)) {
+            stmt.setTimestamp(1, Timestamp.from(Instant.now()));
+            stmt.setInt(2, orderId);
+            stmt.executeUpdate();
+        } catch (SQLException ignored) {
+        }
+    }
+
+    private static void dispatchExpirationFeedback(AutoPix ap, Order order, UUID playerUuid,
+                                                   String paymentId, int maxMinutes) {
+        double eventAmount = order.getTotal() != null ? order.getTotal().doubleValue() : order.getPrice();
+        Runnable feedback = () -> {
+            if (ap != null && Bukkit.getServer() != null) {
+                Player p = playerUuid != null ? Bukkit.getPlayer(playerUuid) : Bukkit.getPlayerExact(order.getPlayer());
                 if (p != null && p.isOnline()) {
                     InventoryManager.removeUnpaidMaps(p);
                     SoundManager.play(p, SoundManager.ORDER_EXPIRED);
@@ -1470,12 +1867,18 @@ public class OrderManager {
                             "{tempo}", Integer.toString(maxMinutes));
                     InventoryManager.refreshOpenInventory(p);
                 }
+            }
 
-                AutoPixEventDispatcher.dispatch(new PaymentCancelledEvent(
-                        order.getId(), order.getPlayer(), playerUuid,
-                        order.getProduct(), order.getPrice(), pd.getPaymentId(),
-                        "cancelled", "expired"));
-            });
+            AutoPixEventDispatcher.dispatch(new PaymentCancelledEvent(
+                    order.getId(), order.getPlayer(), playerUuid,
+                    order.getProduct(), eventAmount, paymentId,
+                    "cancelled", "expired"));
+        };
+
+        if (ap != null && ap.isEnabled() && Bukkit.getServer() != null) {
+            Bukkit.getScheduler().runTask(ap, feedback);
+        } else if (Bukkit.getServer() == null) {
+            feedback.run();
         }
     }
 
@@ -1503,8 +1906,9 @@ public class OrderManager {
 
     public static List<DonorInfo> getTopDonors(int topLimit) {
         List<DonorInfo> topDonors = new ArrayList<>();
-        String sql = "SELECT player AS donor, SUM(price) AS total, COUNT(*) AS orders_count FROM autopix_orders "
-                + "WHERE pix IS NOT NULL GROUP BY player ORDER BY total DESC LIMIT ?;";
+        String sql = "SELECT player AS donor, COALESCE(SUM(price), 0) AS total, COUNT(*) AS orders_count FROM autopix_orders "
+                + "WHERE pix IS NOT NULL AND (status IS NULL OR UPPER(status) IN ('PAID', 'DELIVERING', 'DELIVERED')) "
+                + "GROUP BY player ORDER BY total DESC LIMIT ?;";
 
         try (Connection connection = getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -1513,7 +1917,7 @@ public class OrderManager {
                 while (result.next()) {
                     topDonors.add(new DonorInfo(
                             result.getString("donor"),
-                            roundPrice(result.getDouble("total")),
+                            readMoneyColumn(result, "total"),
                             result.getInt("orders_count")));
                 }
             }
@@ -1533,24 +1937,30 @@ public class OrderManager {
     }
 
     public static void refreshStatsCacheNow(int topLimit) {
+        if (!isDatabaseReady() || isShuttingDown()) {
+            return;
+        }
         List<DonorInfo> donors = getTopDonors(topLimit);
         AutoPixExpansion.updateTopDonorsCache(donors);
 
-        double totalRevenue = 0.0;
+        BigDecimal totalRevenue = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
         int approvedCount = 0;
         int pendingCount = 0;
         Map<String, AutoPixExpansion.PlayerStats> playerStats = new HashMap<>();
 
-        String approvedSql = "SELECT COUNT(*) AS cnt, COALESCE(SUM(price), 0) AS rev FROM autopix_orders WHERE pix IS NOT NULL;";
-        String pendingSql = "SELECT COUNT(*) AS cnt FROM autopix_pix_data WHERE status = 'pending';";
-        String perPlayerSql = "SELECT player, COUNT(*) AS cnt, COALESCE(SUM(price), 0) AS spent FROM autopix_orders WHERE pix IS NOT NULL GROUP BY player;";
+        String approvedSql = "SELECT COUNT(*) AS cnt, COALESCE(SUM(price), 0) AS rev FROM autopix_orders "
+                + "WHERE pix IS NOT NULL AND (status IS NULL OR UPPER(status) IN ('PAID', 'DELIVERING', 'DELIVERED'));";
+        String pendingSql = "SELECT COUNT(*) AS cnt FROM autopix_pix_data WHERE LOWER(status) = 'pending';";
+        String perPlayerSql = "SELECT player, COUNT(*) AS cnt, COALESCE(SUM(price), 0) AS spent FROM autopix_orders "
+                + "WHERE pix IS NOT NULL AND (status IS NULL OR UPPER(status) IN ('PAID', 'DELIVERING', 'DELIVERED')) "
+                + "GROUP BY player;";
 
         try (Connection connection = getConnection()) {
             try (PreparedStatement stmt = connection.prepareStatement(approvedSql);
                  ResultSet rs = stmt.executeQuery()) {
                 if (rs.next()) {
                     approvedCount = rs.getInt("cnt");
-                    totalRevenue = rs.getDouble("rev");
+                    totalRevenue = readMoneyColumn(rs, "rev");
                 }
             }
             try (PreparedStatement stmt = connection.prepareStatement(pendingSql);
@@ -1566,7 +1976,7 @@ public class OrderManager {
                     if (pName != null) {
                         playerStats.put(
                                 pName.toLowerCase(Locale.ROOT),
-                                new AutoPixExpansion.PlayerStats(rs.getInt("cnt"), rs.getDouble("spent")));
+                                new AutoPixExpansion.PlayerStats(rs.getInt("cnt"), readMoneyColumn(rs, "spent")));
                     }
                 }
             }
@@ -1577,10 +1987,28 @@ public class OrderManager {
         }
     }
 
+    private static BigDecimal readMoneyColumn(ResultSet rs, String column) throws SQLException {
+        BigDecimal dec = null;
+        try {
+            dec = rs.getBigDecimal(column);
+        } catch (SQLException ignored) {
+        }
+        if (dec == null) {
+            String raw = rs.getString(column);
+            if (raw != null && !raw.trim().isEmpty()) {
+                try {
+                    dec = new BigDecimal(raw.trim());
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return (dec != null ? dec : BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+    }
+
     private static void logSqlError(String context, SQLException exception) {
         AutoPix instance = AutoPix.getInstance();
-        if (instance != null) {
-            instance.getLogger().warning(context + ": " + exception.getMessage());
+        if (instance != null && exception != null) {
+            instance.getLogger().warning(context + ": " + redactSensitive(exception.getMessage()));
         }
     }
 }

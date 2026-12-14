@@ -31,6 +31,7 @@ public class SubscriptionSuspendedEvent extends Event {
     }
 
     public Player getPlayer() {
+        if (Bukkit.getServer() == null) return null;
         return playerUuid != null ? Bukkit.getPlayer(playerUuid) : null;
     }
 

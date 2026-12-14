@@ -67,6 +67,9 @@ public class AutoPix extends JavaPlugin {
         HOLOGRAM_TASK = null;
         SUBSCRIPTION_TASK = null;
         CartManager.clearAll();
+        if (Bukkit.getServer() != null) {
+            Bukkit.getScheduler().cancelTasks(this);
+        }
         OrderManager.shutdown();
         instance = null;
     }
@@ -109,9 +112,10 @@ public class AutoPix extends JavaPlugin {
                     return;
                 }
             } catch (SQLException exception) {
+                String safeError = redactSensitive(exception.getMessage());
                 Bukkit.getScheduler().runTask(plugin, () -> {
                     Bukkit.getConsoleSender().sendMessage(MSG.getMessage("erro-sql")
-                            .replace("{mensagem}", exception.getMessage()));
+                            .replace("{mensagem}", safeError));
                     plugin.setEnabled(false);
                 });
                 return;
@@ -167,6 +171,9 @@ public class AutoPix extends JavaPlugin {
         HOLOGRAM_TASK = new BukkitRunnable() {
             @Override
             public void run() {
+                if (!OrderManager.isDatabaseReady() || OrderManager.isShuttingDown()) {
+                    return;
+                }
                 OrderManager.refreshStatsCacheNow(topLimit);
             }
         }.runTaskTimerAsynchronously(plugin, 0L, holoInterval * 20L);
@@ -180,5 +187,16 @@ public class AutoPix extends JavaPlugin {
                 }
             }
         }.runTaskTimerAsynchronously(plugin, 600L, 1200L);
+    }
+
+    private static String redactSensitive(String text) {
+        if (text == null || text.isEmpty()) {
+            return "erro desconhecido";
+        }
+        return text
+                .replaceAll("(?i)(jdbc:(?:postgresql|mysql)://)([^/@\\s]+):([^@\\s]+)@", "$1$2:[REDACTED]@")
+                .replaceAll("(?i)(password|pass|token|secret)=([^&;\\s]+)", "$1=[REDACTED]")
+                .replaceAll("Bearer\\s+\\S+", "Bearer [REDACTED]")
+                .replaceAll("npg_\\S+", "npg_[REDACTED]");
     }
 }

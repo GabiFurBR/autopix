@@ -50,6 +50,7 @@ public final class CartManager {
     public static final int MAX_QUANTITY = 64;
 
     private static final Map<UUID, CartState> CARTS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<UUID, Object> SAVE_LOCKS = new ConcurrentHashMap<>();
 
     private CartManager() {
     }
@@ -295,7 +296,7 @@ public final class CartManager {
     public static boolean add(Player player, String menu, int slot, int amount) {
         if (player == null || menu == null || amount <= 0) return false;
         OrderProduct product = InventoryManager.getOrderProduct(menu, slot);
-        if (product == null || product.getPrice() < 0.01f) return false;
+        if (product == null || product.getPriceDecimal().compareTo(new BigDecimal("0.01")) < 0) return false;
         String key = key(menu, slot);
 
         CartState cart = getOrCreateState(player.getUniqueId());
@@ -469,6 +470,7 @@ public final class CartManager {
 
     public static void clearAll() {
         CARTS.clear();
+        SAVE_LOCKS.clear();
     }
 
     public static String getSummary(Player player) {
@@ -552,8 +554,10 @@ public final class CartManager {
         }
     }
 
-    private static synchronized void saveToDatabase(UUID uuid, CartState state) {
+    private static void saveToDatabase(UUID uuid, CartState state) {
         if (uuid == null || !OrderManager.isDatabaseReady()) return;
+        Object playerLock = SAVE_LOCKS.computeIfAbsent(uuid, k -> new Object());
+        synchronized (playerLock) {
         List<CartItem> itemsToSave;
         String coupon;
         UUID cartId;
@@ -636,6 +640,7 @@ public final class CartManager {
             if (plugin != null) {
                 plugin.getLogger().warning("Erro ao persistir carrinho de " + uuid + ": " + ex.getMessage());
             }
+        }
         }
     }
 

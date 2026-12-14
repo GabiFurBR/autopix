@@ -1,5 +1,7 @@
 package io.github.warleysr.autopix.mercadopago;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -8,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -27,6 +30,7 @@ import io.github.warleysr.autopix.api.AutoPixAPI;
  */
 public final class WebhookHttpServer {
 
+    public static final int MAX_BODY_BYTES = 65536;
     private static volatile HttpServer server;
     private static volatile ExecutorService executor;
     private static final AtomicInteger THREAD_COUNTER = new AtomicInteger(0);
@@ -92,7 +96,7 @@ public final class WebhookHttpServer {
         try {
             HttpServer candidate = HttpServer.create(new InetSocketAddress(normalizedHost, port), 32);
             ExecutorService pool = Executors.newFixedThreadPool(4, r -> {
-                Thread t = new Thread(r, "AutoPix-Webhook-HTTP-" + THREAD_COUNTER.incrementAndGet());
+                Thread t = new Thread(r, "BetterAutoPix-Webhook-HTTP-" + THREAD_COUNTER.incrementAndGet());
                 t.setDaemon(true);
                 return t;
             });
@@ -126,14 +130,21 @@ public final class WebhookHttpServer {
         executor = null;
         if (current != null) {
             try {
-                current.stop(0);
+                current.stop(1);
             } catch (Exception ignored) {
             }
         }
         if (currentPool != null) {
             try {
+                currentPool.shutdown();
+                if (!currentPool.awaitTermination(3, TimeUnit.SECONDS)) {
+                    currentPool.shutdownNow();
+                }
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
                 currentPool.shutdownNow();
             } catch (Exception ignored) {
+                currentPool.shutdownNow();
             }
         }
     }
@@ -238,7 +249,11 @@ public final class WebhookHttpServer {
 
             String body;
             try (InputStream is = exchange.getRequestBody()) {
-                byte[] bytes = is.readAllBytes();
+                byte[] bytes = readLimitedBody(is, MAX_BODY_BYTES);
+                if (bytes == null) {
+                    sendResponse(exchange, 413, "{\"error\":\"payload_too_large\"}");
+                    return;
+                }
                 body = new String(bytes, StandardCharsets.UTF_8);
             }
 
@@ -283,13 +298,26 @@ public final class WebhookHttpServer {
                     ? "mp_notif_" + notificationId
                     : null;
 
-            boolean processed = AutoPixAPI.processWebhookNotification(
+            AutoPixAPI.WebhookProcessOutcome outcome = AutoPixAPI.processWebhookNotificationDetailed(
                     topic, dataId, effectiveIdempotencyKey, xSignature, parsed.getRequestId(), secret);
 
-            if (processed) {
-                sendResponse(exchange, 200, "{\"status\":\"processed\"}");
-            } else {
-                sendResponse(exchange, 500, "{\"error\":\"processing_failed\"}");
+            switch (outcome) {
+                case PROCESSED:
+                    sendResponse(exchange, 200, "{\"status\":\"processed\"}");
+                    break;
+                case PERMANENTLY_REJECTED:
+                    sendResponse(exchange, 200, "{\"status\":\"permanently_rejected\"}");
+                    break;
+                case IGNORED:
+                    sendResponse(exchange, 200, "{\"status\":\"ignored\"}");
+                    break;
+                case UNAUTHORIZED:
+                    sendResponse(exchange, 401, "{\"error\":\"invalid_signature\"}");
+                    break;
+                case TRANSIENT_FAILURE:
+                default:
+                    sendResponse(exchange, 500, "{\"error\":\"processing_failed\"}");
+                    break;
             }
         } catch (Exception ex) {
             try {
@@ -297,6 +325,21 @@ public final class WebhookHttpServer {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    private static byte[] readLimitedBody(InputStream is, int maxBytes) throws IOException {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        byte[] chunk = new byte[4096];
+        int totalRead = 0;
+        int read;
+        while ((read = is.read(chunk)) != -1) {
+            totalRead += read;
+            if (totalRead > maxBytes) {
+                return null;
+            }
+            buffer.write(chunk, 0, read);
+        }
+        return buffer.toByteArray();
     }
 
     private static void sendResponse(HttpExchange exchange, int statusCode, String body) throws Exception {

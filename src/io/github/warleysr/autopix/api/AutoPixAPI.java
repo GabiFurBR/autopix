@@ -27,6 +27,7 @@ import io.github.warleysr.autopix.MSG;
 import io.github.warleysr.autopix.OrderManager;
 import io.github.warleysr.autopix.SoundManager;
 import io.github.warleysr.autopix.TimeManager;
+import io.github.warleysr.autopix.api.OrderStatus;
 import io.github.warleysr.autopix.cart.CartManager;
 import io.github.warleysr.autopix.catalog.CatalogManager;
 import io.github.warleysr.autopix.catalog.CustomDonationConfig;
@@ -55,8 +56,21 @@ import io.github.warleysr.autopix.subscription.SubscriptionManager;
  */
 public final class AutoPixAPI {
 
+    public enum WebhookProcessOutcome {
+        PROCESSED,
+        PERMANENTLY_REJECTED,
+        UNAUTHORIZED,
+        IGNORED,
+        TRANSIENT_FAILURE
+    }
+
+    private static final class WebhookLock {
+        int activeUsers;
+    }
+
+    private static final int MAX_WEBHOOK_LOCKS = 4096;
     private static volatile String webhookSecretOverride;
-    private static final ConcurrentHashMap<String, Object> WEBHOOK_PAYMENT_LOCKS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, WebhookLock> WEBHOOK_PAYMENT_LOCKS = new ConcurrentHashMap<>();
 
     private AutoPixAPI() {
     }
@@ -125,7 +139,7 @@ public final class AutoPixAPI {
         AutoPix plugin = AutoPix.getInstance();
         if (!isAvailable()) {
             completeOnMainThread(plugin, future,
-                    OrderCreationResult.failure("service_unavailable", "O banco de dados do AutoPix ainda não está pronto."));
+                    OrderCreationResult.failure("service_unavailable", "O banco de dados do BetterAutoPix ainda não está pronto."));
             return future;
         }
 
@@ -267,10 +281,15 @@ public final class AutoPixAPI {
 
                 BigDecimal discount = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
                 BigDecimal calcTotal = subtotal.setScale(2, RoundingMode.HALF_UP);
+                BigDecimal minTotal = new BigDecimal("0.01");
                 if (discountPercent > 0 && subtotal.compareTo(BigDecimal.ZERO) > 0) {
                     discount = subtotal.multiply(BigDecimal.valueOf(discountPercent))
                             .divide(BigDecimal.valueOf(100L), 2, RoundingMode.HALF_UP);
                     calcTotal = subtotal.subtract(discount).setScale(2, RoundingMode.HALF_UP);
+                    if (subtotal.compareTo(minTotal) >= 0 && calcTotal.compareTo(minTotal) < 0) {
+                        calcTotal = minTotal;
+                        discount = subtotal.subtract(calcTotal).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+                    }
                 }
 
                 final BigDecimal total = calcTotal;
@@ -306,7 +325,7 @@ public final class AutoPixAPI {
                 } else {
                     try {
                         String pixKey = AutoPix.getPixKey() != null ? AutoPix.getPixKey() : "123456789";
-                        String pixName = AutoPix.getPixName() != null ? AutoPix.getPixName() : "AutoPix";
+                        String pixName = AutoPix.getPixName() != null ? AutoPix.getPixName() : "BetterAutoPix";
                         qrPayload = PixGenerator.generatePayload(pixKey, pixName, summary, total);
                     } catch (Exception ex) {
                         qrPayload = null;
@@ -362,13 +381,13 @@ public final class AutoPixAPI {
                         CartManager.clearCart(playerUuid);
                     }
 
-                    if (Bukkit.getServer() != null && plugin != null) {
+                    if (Bukkit.getServer() != null && plugin != null && plugin.isEnabled()) {
                         Player onlineP = Bukkit.getPlayer(playerUuid);
                         if (onlineP != null && onlineP.isOnline() && request.isGiveMap()) {
                             try {
                                 BufferedImage qrImage = ImageCreator.generateQR(finalQr);
                                 if (qrImage != null) {
-                                    OrderProduct mapProduct = new OrderProduct(summary, finalTotalFloat, null,
+                                    OrderProduct mapProduct = new OrderProduct(summary, total, null,
                                             Collections.emptyList(), Collections.emptyList());
                                     org.bukkit.inventory.ItemStack map = ImageCreator.generateMap(qrImage, onlineP, mapProduct);
                                     if (!InventoryManager.deliverPaymentMapSafely(onlineP, map)) {
@@ -383,10 +402,12 @@ public final class AutoPixAPI {
                     future.complete(OrderCreationResult.success(finalOrder, payment));
                 };
 
-                if (plugin != null && plugin.isEnabled() && Bukkit.getServer() != null) {
+                if (Bukkit.getServer() == null || Bukkit.isPrimaryThread()) {
+                    postCreateMainThread.run();
+                } else if (plugin != null && plugin.isEnabled()) {
                     Bukkit.getScheduler().runTask(plugin, postCreateMainThread);
                 } else {
-                    postCreateMainThread.run();
+                    future.complete(OrderCreationResult.success(finalOrder, payment));
                 }
             } catch (Exception ex) {
                 if (plugin != null) {
@@ -787,18 +808,31 @@ public final class AutoPixAPI {
      */
     public static boolean processWebhookNotification(String topic, String paymentId, String idempotencyKey,
                                                      String xSignature, String xRequestId, String webhookSecret) {
+        return processWebhookNotificationDetailed(
+                topic, paymentId, idempotencyKey, xSignature, xRequestId, webhookSecret)
+                == WebhookProcessOutcome.PROCESSED;
+    }
+
+    /**
+     * Detailed authenticated webhook notification handler distinguishing permanent rejections
+     * (e.g., rejected/cancelled provider status or amount/currency/reference mismatches) from
+     * transient provider/database failures so HTTP receivers can return 200 vs 500 accurately.
+     */
+    public static WebhookProcessOutcome processWebhookNotificationDetailed(
+            String topic, String paymentId, String idempotencyKey,
+            String xSignature, String xRequestId, String webhookSecret) {
         if (!OrderManager.isDatabaseReady() || OrderManager.isShuttingDown()) {
-            return false;
+            return WebhookProcessOutcome.TRANSIENT_FAILURE;
         }
         if (paymentId == null || paymentId.trim().isEmpty()) {
-            return false;
+            return WebhookProcessOutcome.IGNORED;
         }
         if (topic != null && !topic.trim().isEmpty()) {
             String normalizedTopic = topic.trim().toLowerCase(Locale.ROOT);
             if (!normalizedTopic.equals("payment")
                     && !normalizedTopic.equals("payment.updated")
                     && !normalizedTopic.equals("payment.created")) {
-                return false;
+                return WebhookProcessOutcome.IGNORED;
             }
         }
 
@@ -809,7 +843,7 @@ public final class AutoPixAPI {
                 plugin.getLogger().warning("Webhook recusado para pagamento #" + trimmedPaymentId
                         + ": segredo de webhook nao configurado.");
             }
-            return false;
+            return WebhookProcessOutcome.UNAUTHORIZED;
         }
 
         if (!WebhookValidator.validateSignature(xSignature, xRequestId, trimmedPaymentId, webhookSecret.trim())) {
@@ -818,7 +852,7 @@ public final class AutoPixAPI {
                 plugin.getLogger().warning("Webhook recusado para pagamento #" + trimmedPaymentId
                         + ": assinatura HMAC-SHA256 invalida ou ausente.");
             }
-            return false;
+            return WebhookProcessOutcome.UNAUTHORIZED;
         }
 
         String trimmedRequestId = xRequestId != null ? xRequestId.trim() : "";
@@ -827,96 +861,146 @@ public final class AutoPixAPI {
                 ? idempotencyKey.trim()
                 : reqKey;
 
-        Object paymentLock = WEBHOOK_PAYMENT_LOCKS.computeIfAbsent(trimmedPaymentId, k -> new Object());
-        synchronized (paymentLock) {
-            String eventId = UUID.randomUUID().toString();
-            try (Connection connection = OrderManager.getConnection()) {
-                String checkSql = "SELECT event_id, status FROM autopix_webhook_events WHERE idempotency_key = ? OR idempotency_key = ?;";
-                try (PreparedStatement checkStmt = connection.prepareStatement(checkSql)) {
-                    checkStmt.setString(1, key);
-                    checkStmt.setString(2, reqKey);
-                    try (ResultSet rs = checkStmt.executeQuery()) {
-                        String reusableEventId = null;
-                        while (rs.next()) {
-                            String existingStatus = rs.getString("status");
-                            if ("PROCESSED".equalsIgnoreCase(existingStatus)) {
-                                return true;
+        WebhookLock paymentLock = WEBHOOK_PAYMENT_LOCKS.compute(trimmedPaymentId, (k, existing) -> {
+            WebhookLock lock = existing != null ? existing : new WebhookLock();
+            lock.activeUsers++;
+            return lock;
+        });
+        try {
+            synchronized (paymentLock) {
+                String eventId = UUID.randomUUID().toString();
+                try (Connection connection = OrderManager.getConnection()) {
+                    String checkSql = "SELECT event_id, status, last_error FROM autopix_webhook_events "
+                            + "WHERE idempotency_key = ? OR idempotency_key = ?;";
+                    try (PreparedStatement checkStmt = connection.prepareStatement(checkSql)) {
+                        checkStmt.setString(1, key);
+                        checkStmt.setString(2, reqKey);
+                        try (ResultSet rs = checkStmt.executeQuery()) {
+                            String reusableEventId = null;
+                            while (rs.next()) {
+                                String existingStatus = rs.getString("status");
+                                if ("PROCESSED".equalsIgnoreCase(existingStatus)) {
+                                    String lastError = rs.getString("last_error");
+                                    if (lastError != null && !lastError.trim().isEmpty()) {
+                                        return WebhookProcessOutcome.PERMANENTLY_REJECTED;
+                                    }
+                                    return WebhookProcessOutcome.PROCESSED;
+                                }
+                                if (reusableEventId == null) {
+                                    reusableEventId = rs.getString("event_id");
+                                }
                             }
-                            if (reusableEventId == null) {
-                                reusableEventId = rs.getString("event_id");
-                            }
-                        }
-                        if (reusableEventId != null) {
-                            eventId = reusableEventId;
-                            try (PreparedStatement updateProcessing = connection.prepareStatement(
-                                    "UPDATE autopix_webhook_events SET status = 'PROCESSING', last_error = NULL WHERE event_id = ?;")) {
-                                updateProcessing.setString(1, eventId);
-                                updateProcessing.executeUpdate();
-                            }
-                        } else {
-                            String insertSql = "INSERT INTO autopix_webhook_events "
-                                    + "(event_id, idempotency_key, topic, payment_id, status, payload, processed_at, created_at) "
-                                    + "VALUES (?, ?, ?, ?, 'PROCESSING', ?, NULL, CURRENT_TIMESTAMP);";
-                            try (PreparedStatement insert = connection.prepareStatement(insertSql)) {
-                                insert.setString(1, eventId);
-                                insert.setString(2, key);
-                                insert.setString(3, topic != null ? topic : "payment");
-                                insert.setString(4, trimmedPaymentId);
-                                insert.setString(5, "payment_id=" + trimmedPaymentId
-                                        + ";notification_key=" + key + ";request_id=" + trimmedRequestId);
-                                insert.executeUpdate();
+                            if (reusableEventId != null) {
+                                eventId = reusableEventId;
+                                try (PreparedStatement updateProcessing = connection.prepareStatement(
+                                        "UPDATE autopix_webhook_events SET status = 'PROCESSING', last_error = NULL WHERE event_id = ?;")) {
+                                    updateProcessing.setString(1, eventId);
+                                    updateProcessing.executeUpdate();
+                                }
+                            } else {
+                                String insertSql = "INSERT INTO autopix_webhook_events "
+                                        + "(event_id, idempotency_key, topic, payment_id, status, payload, processed_at, created_at) "
+                                        + "VALUES (?, ?, ?, ?, 'PROCESSING', ?, NULL, CURRENT_TIMESTAMP);";
+                                try (PreparedStatement insert = connection.prepareStatement(insertSql)) {
+                                    insert.setString(1, eventId);
+                                    insert.setString(2, key);
+                                    insert.setString(3, topic != null ? topic : "payment");
+                                    insert.setString(4, trimmedPaymentId);
+                                    insert.setString(5, "payment_id=" + trimmedPaymentId
+                                            + ";notification_key=" + key + ";request_id=" + trimmedRequestId);
+                                    insert.executeUpdate();
+                                }
                             }
                         }
                     }
+                } catch (SQLException ex) {
+                    AutoPix plugin = AutoPix.getInstance();
+                    if (plugin != null) {
+                        plugin.getLogger().warning("Erro ao registrar inicio de webhook para pagamento #"
+                                + trimmedPaymentId + ": " + ex.getMessage());
+                    }
+                    return WebhookProcessOutcome.TRANSIENT_FAILURE;
                 }
-            } catch (SQLException ex) {
-                AutoPix plugin = AutoPix.getInstance();
-                if (plugin != null) {
-                    plugin.getLogger().warning("Erro ao registrar inicio de webhook para pagamento #"
-                            + trimmedPaymentId + ": " + ex.getMessage());
-                }
-                return false;
-            }
 
-            boolean reconciled = false;
-            String errorReason = null;
-            try {
-                reconciled = OrderManager.reconcilePaymentById(AutoPix.getInstance(), trimmedPaymentId);
-                if (!reconciled) {
-                    errorReason = "Reconciliacao recusada pelo provedor ou validacao de pagamento.";
+                OrderManager.ReconciliationOutcome reconciliationOutcome;
+                String errorReason = null;
+                try {
+                    reconciliationOutcome = OrderManager.reconcilePaymentDetailed(
+                            AutoPix.getInstance(), trimmedPaymentId);
+                    if (reconciliationOutcome == null) {
+                        reconciliationOutcome = OrderManager.ReconciliationOutcome.TRANSIENT_FAILURE;
+                        errorReason = "Resultado nulo na reconciliacao do pagamento.";
+                    } else if (reconciliationOutcome == OrderManager.ReconciliationOutcome.PERMANENTLY_REJECTED) {
+                        errorReason = "Reconciliacao recusada definitivamente pelo provedor ou validacao de pagamento.";
+                    } else if (reconciliationOutcome == OrderManager.ReconciliationOutcome.TRANSIENT_FAILURE) {
+                        errorReason = "Falha transitoria ao consultar provedor ou atualizar banco.";
+                    }
+                } catch (Exception ex) {
+                    errorReason = ex.getMessage();
+                    reconciliationOutcome = OrderManager.ReconciliationOutcome.TRANSIENT_FAILURE;
                 }
-            } catch (Exception ex) {
-                errorReason = ex.getMessage();
-                reconciled = false;
-            }
 
-            try (Connection connection = OrderManager.getConnection()) {
-                if (reconciled) {
-                    String completeSql = "UPDATE autopix_webhook_events "
-                            + "SET status = 'PROCESSED', processed_at = CURRENT_TIMESTAMP, last_error = NULL "
-                            + "WHERE event_id = ?;";
-                    try (PreparedStatement stmt = connection.prepareStatement(completeSql)) {
-                        stmt.setString(1, eventId);
-                        if (stmt.executeUpdate() <= 0) {
-                            return false;
+                try (Connection connection = OrderManager.getConnection()) {
+                    if (reconciliationOutcome == OrderManager.ReconciliationOutcome.PROCESSED) {
+                        String completeSql = "UPDATE autopix_webhook_events "
+                                + "SET status = 'PROCESSED', processed_at = CURRENT_TIMESTAMP, last_error = NULL "
+                                + "WHERE event_id = ?;";
+                        try (PreparedStatement stmt = connection.prepareStatement(completeSql)) {
+                            stmt.setString(1, eventId);
+                            if (stmt.executeUpdate() <= 0) {
+                                return WebhookProcessOutcome.TRANSIENT_FAILURE;
+                            }
                         }
+                        return WebhookProcessOutcome.PROCESSED;
+                    } else if (reconciliationOutcome == OrderManager.ReconciliationOutcome.PERMANENTLY_REJECTED) {
+                        String rejectSql = "UPDATE autopix_webhook_events "
+                                + "SET status = 'PROCESSED', processed_at = CURRENT_TIMESTAMP, last_error = ? "
+                                + "WHERE event_id = ?;";
+                        try (PreparedStatement stmt = connection.prepareStatement(rejectSql)) {
+                            stmt.setString(1, errorReason != null ? errorReason : "permanently_rejected");
+                            stmt.setString(2, eventId);
+                            if (stmt.executeUpdate() <= 0) {
+                                return WebhookProcessOutcome.TRANSIENT_FAILURE;
+                            }
+                        }
+                        return WebhookProcessOutcome.PERMANENTLY_REJECTED;
+                    } else {
+                        String failSql = "DELETE FROM autopix_webhook_events WHERE event_id = ? AND status <> 'PROCESSED';";
+                        try (PreparedStatement stmt = connection.prepareStatement(failSql)) {
+                            stmt.setString(1, eventId);
+                            stmt.executeUpdate();
+                        }
+                        return WebhookProcessOutcome.TRANSIENT_FAILURE;
                     }
-                    return true;
-                } else {
-                    String failSql = "DELETE FROM autopix_webhook_events WHERE event_id = ? AND status <> 'PROCESSED';";
-                    try (PreparedStatement stmt = connection.prepareStatement(failSql)) {
-                        stmt.setString(1, eventId);
-                        stmt.executeUpdate();
+                } catch (SQLException ex) {
+                    AutoPix plugin = AutoPix.getInstance();
+                    if (plugin != null) {
+                        plugin.getLogger().warning("Erro ao finalizar status de webhook para pagamento #"
+                                + trimmedPaymentId + " (" + errorReason + "): " + ex.getMessage());
                     }
-                    return false;
+                    return WebhookProcessOutcome.TRANSIENT_FAILURE;
                 }
-            } catch (SQLException ex) {
-                AutoPix plugin = AutoPix.getInstance();
-                if (plugin != null) {
-                    plugin.getLogger().warning("Erro ao finalizar status de webhook para pagamento #"
-                            + trimmedPaymentId + " (" + errorReason + "): " + ex.getMessage());
+            }
+        } finally {
+            releaseWebhookLock(trimmedPaymentId);
+        }
+    }
+
+    private static void releaseWebhookLock(String paymentId) {
+        WEBHOOK_PAYMENT_LOCKS.computeIfPresent(paymentId, (k, existing) -> {
+            existing.activeUsers = Math.max(0, existing.activeUsers - 1);
+            if (existing.activeUsers <= 0 && WEBHOOK_PAYMENT_LOCKS.size() > MAX_WEBHOOK_LOCKS) {
+                return null;
+            }
+            return existing;
+        });
+        if (WEBHOOK_PAYMENT_LOCKS.size() > MAX_WEBHOOK_LOCKS) {
+            for (String candidateKey : WEBHOOK_PAYMENT_LOCKS.keySet()) {
+                if (WEBHOOK_PAYMENT_LOCKS.size() <= MAX_WEBHOOK_LOCKS) {
+                    break;
                 }
-                return false;
+                WEBHOOK_PAYMENT_LOCKS.computeIfPresent(candidateKey, (k, lock) ->
+                        lock.activeUsers <= 0 ? null : lock);
             }
         }
     }
@@ -953,8 +1037,16 @@ public final class AutoPixAPI {
         return CartManager.getSubtotal(player).floatValue();
     }
 
+    public static BigDecimal getCartSubtotalDecimal(Player player) {
+        return CartManager.getSubtotal(player);
+    }
+
     public static float getCartTotal(Player player) {
         return CartManager.getTotal(player).floatValue();
+    }
+
+    public static BigDecimal getCartTotalDecimal(Player player) {
+        return CartManager.getTotal(player);
     }
 
     public static int getCartItemCount(Player player) {
@@ -1000,15 +1092,18 @@ public final class AutoPixAPI {
 
         List<OrderItem> orderItems = CartManager.createOrderSnapshot(player);
         if (orderItems.isEmpty()) {
-            player.sendMessage("§b[AutoPix] §cSeu carrinho está vazio.");
+            player.sendMessage("§b[BetterAutoPix] §cSeu carrinho está vazio.");
             return false;
         }
 
-        final float total = CartManager.getTotal(player).floatValue();
-        if (!Float.isFinite(total) || total < 0.01f) {
-            player.sendMessage("§b[AutoPix] §cO total do carrinho precisa ser de pelo menos R$ 0,01.");
+        final BigDecimal subtotal = CartManager.getSubtotal(player).setScale(2, RoundingMode.HALF_UP);
+        final BigDecimal total = CartManager.getTotal(player).setScale(2, RoundingMode.HALF_UP);
+        if (!PixGenerator.isValidCurrencyAmount(total)) {
+            player.sendMessage("§b[BetterAutoPix] §cO total do carrinho precisa ser de pelo menos R$ 0,01.");
             return false;
         }
+        final BigDecimal discount = subtotal.subtract(total).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+        final String couponCode = CartManager.getCouponName(player);
 
         if (!OrderManager.tryAcquireCreateLock(player.getName())) {
             MSG.sendMessage(player, "processando-pedido");
@@ -1039,9 +1134,44 @@ public final class AutoPixAPI {
             try {
                 if (!plugin.isEnabled() || !OrderManager.isDatabaseReady()) return;
 
+                Order existingByKey = OrderManager.getOrderByIdempotencyKey(checkoutIdempotencyKey);
+                if (existingByKey != null) {
+                    PixData existingPix = OrderManager.getPixData(existingByKey);
+                    String existingQr = existingPix != null ? existingPix.getQrCode() : null;
+                    if (existingQr == null) {
+                        Payment existingPay = OrderManager.getPaymentByOrderId(existingByKey.getId());
+                        if (existingPay != null) existingQr = existingPay.getQrCode();
+                    }
+                    final String reuseQr = existingQr;
+                    final BufferedImage reuseImg = (generateMap && reuseQr != null && !reuseQr.isEmpty())
+                            ? ImageCreator.generateQR(reuseQr)
+                            : null;
+                    Bukkit.getScheduler().runTask(plugin, () -> {
+                        try {
+                            CartManager.clear(player);
+                            if (reuseImg != null && player.isOnline()) {
+                                OrderProduct mapProduct = new OrderProduct(summary, existingByKey.getTotal(), null,
+                                        Collections.emptyList(), Collections.emptyList());
+                                org.bukkit.inventory.ItemStack map = ImageCreator.generateMap(reuseImg, player, mapProduct);
+                                if (!InventoryManager.deliverPaymentMapSafely(player, map)) {
+                                    MSG.sendMessage(player, "mao-vazia");
+                                }
+                                SoundManager.play(player, SoundManager.GENERATE_QR);
+                            }
+                        } finally {
+                            OrderManager.releaseCreateLock(playerName);
+                        }
+                    });
+                    releaseLockNow = false;
+                    return;
+                }
+
                 if (automaticMode) {
                     Order lastOrder = OrderManager.getLastOrder(playerName);
-                    if (lastOrder != null && !lastOrder.isValidated()) {
+                    if (lastOrder != null && !lastOrder.isValidated()
+                            && (lastOrder.getStatus() == OrderStatus.CREATED
+                            || lastOrder.getStatus() == OrderStatus.PENDING
+                            || lastOrder.getStatus() == OrderStatus.PAYMENT_PENDING)) {
                         PixData previousPix = OrderManager.getPixData(lastOrder);
                         long elapsed = TimeUnit.MILLISECONDS.toMinutes(
                                 Math.max(0L, System.currentTimeMillis() - lastOrder.getCreated().getTime()));
@@ -1052,7 +1182,9 @@ public final class AutoPixAPI {
                     }
                 }
 
+                Instant expiresAt = Instant.now().plusSeconds(maxMinutes * 60L);
                 String qrPayload;
+                String paymentId;
                 if (automaticMode) {
                     pixData = MercadoPagoAPI.createPixPayment(plugin, playerName, summary, total,
                             checkoutIdempotencyKey);
@@ -1061,13 +1193,18 @@ public final class AutoPixAPI {
                         return;
                     }
                     qrPayload = pixData.getQrCode();
+                    paymentId = pixData.getPaymentId();
                 } else {
                     qrPayload = PixGenerator.generatePayload(
                             AutoPix.getPixKey(), AutoPix.getPixName(), summary, total);
+                    paymentId = "manual_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+                    if (qrPayload != null && !qrPayload.trim().isEmpty()) {
+                        pixData = new PixData(paymentId, qrPayload);
+                    }
                 }
 
                 if (qrPayload == null || qrPayload.trim().isEmpty()) {
-                    if (pixData != null) {
+                    if (pixData != null && automaticMode) {
                         try { MercadoPagoAPI.cancelPayment(plugin, pixData.getPaymentId()); }
                         catch (Exception ignored) { }
                     }
@@ -1077,10 +1214,11 @@ public final class AutoPixAPI {
 
                 BufferedImage qrImage = generateMap ? ImageCreator.generateQR(qrPayload) : null;
 
-                Order order = OrderManager.createOrderWithItems(
-                        playerName, summary, total, pixData, orderItems);
+                Order order = OrderManager.createOrderDetailed(
+                        playerName, playerUuid, summary, total, subtotal, discount,
+                        couponCode, expiresAt, pixData, orderItems, checkoutIdempotencyKey);
                 if (order == null) {
-                    if (pixData != null) {
+                    if (pixData != null && automaticMode) {
                         try {
                             if (!MercadoPagoAPI.cancelPayment(plugin, pixData.getPaymentId())) {
                                 plugin.getLogger().severe("Cobranca PIX orfa #" + pixData.getPaymentId()
@@ -1095,6 +1233,12 @@ public final class AutoPixAPI {
                     return;
                 }
 
+                Payment payment = new Payment(
+                        paymentId, paymentId, PaymentStatus.PENDING,
+                        qrPayload, qrPayload, null, expiresAt);
+                OrderManager.savePayment(payment, order.getId(), total);
+                OrderManager.refreshStatsCacheAsync(plugin);
+
                 orderPersisted = true;
                 Order createdOrder = order;
                 PixData createdPixData = pixData;
@@ -1102,7 +1246,7 @@ public final class AutoPixAPI {
                 Bukkit.getScheduler().runTask(plugin, () -> {
                     try {
                         AutoPixEventDispatcher.dispatch(new OrderCreatedEvent(
-                                createdOrder.getId(), playerName, playerUuid, summary, total,
+                                createdOrder.getId(), playerName, playerUuid, summary, total.doubleValue(),
                                 createdPixData != null ? createdPixData.getPaymentId() : null,
                                 "pending", createdOrder.getCreated().getTime(), qrPayload, orderItems));
                         CartManager.clear(player);
@@ -1138,7 +1282,7 @@ public final class AutoPixAPI {
                 });
                 releaseLockNow = false;
             } catch (Exception exception) {
-                if (!orderPersisted && pixData != null) {
+                if (!orderPersisted && pixData != null && automaticMode) {
                     try {
                         if (!MercadoPagoAPI.cancelPayment(plugin, pixData.getPaymentId())) {
                             plugin.getLogger().severe("Cobranca PIX orfa #" + pixData.getPaymentId()
@@ -1183,7 +1327,7 @@ public final class AutoPixAPI {
         return command.replace("{player}", playerName)
                 .replace("{produto}", item.getProduct())
                 .replace("{quantidade}", Integer.toString(item.getQuantity()))
-                .replace("{preco}", String.format(Locale.ROOT, "%.2f", item.getLineTotal()).replace('.', ','))
+                .replace("{preco}", String.format(Locale.ROOT, "%.2f", item.getLineTotalDecimal()).replace('.', ','))
                 .replace('&', '§');
     }
 }

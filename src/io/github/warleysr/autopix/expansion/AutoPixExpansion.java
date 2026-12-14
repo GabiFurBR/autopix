@@ -1,5 +1,7 @@
 package io.github.warleysr.autopix.expansion;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -17,11 +19,22 @@ public class AutoPixExpansion extends PlaceholderExpansion {
 
     public static final class PlayerStats {
         private final int approvedOrders;
-        private final double totalSpent;
+        private final BigDecimal totalSpentDecimal;
 
         public PlayerStats(int approvedOrders, double totalSpent) {
-            this.approvedOrders = approvedOrders;
-            this.totalSpent = totalSpent;
+            this(approvedOrders, Double.isFinite(totalSpent)
+                    ? BigDecimal.valueOf(totalSpent)
+                    : BigDecimal.ZERO);
+        }
+
+        public PlayerStats(int approvedOrders, BigDecimal totalSpent) {
+            this.approvedOrders = Math.max(0, approvedOrders);
+            BigDecimal normalized = totalSpent != null
+                    ? totalSpent.setScale(2, RoundingMode.HALF_UP)
+                    : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+            this.totalSpentDecimal = normalized.compareTo(BigDecimal.ZERO) < 0
+                    ? BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
+                    : normalized;
         }
 
         public int getApprovedOrders() {
@@ -29,12 +42,16 @@ public class AutoPixExpansion extends PlaceholderExpansion {
         }
 
         public double getTotalSpent() {
-            return totalSpent;
+            return totalSpentDecimal.doubleValue();
+        }
+
+        public BigDecimal getTotalSpentDecimal() {
+            return totalSpentDecimal;
         }
     }
 
     private static volatile List<DonorInfo> topDonors = Collections.emptyList();
-    private static volatile double totalApprovedRevenue = 0.0;
+    private static volatile BigDecimal totalApprovedRevenue = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
     private static volatile int approvedOrdersCount = 0;
     private static volatile int pendingOrdersCount = 0;
     private static final Map<String, PlayerStats> PLAYER_STATS_CACHE = new ConcurrentHashMap<>();
@@ -55,7 +72,7 @@ public class AutoPixExpansion extends PlaceholderExpansion {
         if (plugin != null && plugin.getDescription() != null && !plugin.getDescription().getAuthors().isEmpty()) {
             return String.join(", ", plugin.getDescription().getAuthors());
         }
-        return "warleysr";
+        return "NeoLabs";
     }
 
     @Override
@@ -69,7 +86,7 @@ public class AutoPixExpansion extends PlaceholderExpansion {
         if (plugin != null && plugin.getDescription() != null) {
             return plugin.getDescription().getVersion();
         }
-        return "1.1.0-neon";
+        return "1.1.0";
     }
 
     @Override
@@ -92,10 +109,10 @@ public class AutoPixExpansion extends PlaceholderExpansion {
                 return Integer.toString(pendingOrdersCount);
             case "jogador_gasto":
             case "player_spent":
-                return formatMoney(getPlayerStats(player).getTotalSpent());
+                return formatMoney(getPlayerStats(player).getTotalSpentDecimal());
             case "jogador_gasto_formatado":
             case "player_spent_formatted":
-                return "R$ " + formatMoney(getPlayerStats(player).getTotalSpent());
+                return "R$ " + formatMoney(getPlayerStats(player).getTotalSpentDecimal());
             case "jogador_compras":
             case "player_orders":
                 return Integer.toString(getPlayerStats(player).getApprovedOrders());
@@ -139,7 +156,7 @@ public class AutoPixExpansion extends PlaceholderExpansion {
         }
         return template
                 .replace("{doador}", info.getDonor())
-                .replace("{total}", formatMoney(info.getTotal()));
+                .replace("{total}", formatMoney(donorTotalDecimal(info)));
     }
 
     private static String resolveTopField(String posStr, String field) {
@@ -150,10 +167,10 @@ public class AutoPixExpansion extends PlaceholderExpansion {
                 return info != null ? info.getDonor() : "---";
             case "valor":
             case "value":
-                return info != null ? formatMoney(info.getTotal()) : "0,00";
+                return info != null ? formatMoney(donorTotalDecimal(info)) : "0,00";
             case "valor_formatado":
             case "value_formatted":
-                return "R$ " + (info != null ? formatMoney(info.getTotal()) : "0,00");
+                return "R$ " + (info != null ? formatMoney(donorTotalDecimal(info)) : "0,00");
             case "compras":
             case "orders":
                 return info != null ? Integer.toString(info.getOrdersCount()) : "0";
@@ -177,15 +194,25 @@ public class AutoPixExpansion extends PlaceholderExpansion {
 
     private static PlayerStats getPlayerStats(OfflinePlayer player) {
         if (player == null || player.getName() == null) {
-            return new PlayerStats(0, 0.0);
+            return new PlayerStats(0, BigDecimal.ZERO);
         }
         return PLAYER_STATS_CACHE.getOrDefault(
                 player.getName().toLowerCase(Locale.ROOT),
-                new PlayerStats(0, 0.0));
+                new PlayerStats(0, BigDecimal.ZERO));
     }
 
-    private static String formatMoney(double value) {
-        return String.format(Locale.ROOT, "%.2f", value).replace('.', ',');
+    private static BigDecimal donorTotalDecimal(DonorInfo info) {
+        if (info == null || info.getTotalDecimal() == null) {
+            return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        }
+        return info.getTotalDecimal().setScale(2, RoundingMode.HALF_UP);
+    }
+
+    private static String formatMoney(BigDecimal value) {
+        BigDecimal normalized = value != null
+                ? value.setScale(2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        return normalized.toPlainString().replace('.', ',');
     }
 
     public static void updateTopDonorsCache(List<DonorInfo> donors) {
@@ -193,7 +220,19 @@ public class AutoPixExpansion extends PlaceholderExpansion {
     }
 
     public static void updateGlobalStatsCache(double revenue, int approvedCount, int pendingCount) {
-        totalApprovedRevenue = Math.max(0.0, revenue);
+        updateGlobalStatsCache(
+                Double.isFinite(revenue) ? BigDecimal.valueOf(revenue) : BigDecimal.ZERO,
+                approvedCount,
+                pendingCount);
+    }
+
+    public static void updateGlobalStatsCache(BigDecimal revenue, int approvedCount, int pendingCount) {
+        BigDecimal normalized = revenue != null
+                ? revenue.setScale(2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        totalApprovedRevenue = normalized.compareTo(BigDecimal.ZERO) < 0
+                ? BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
+                : normalized;
         approvedOrdersCount = Math.max(0, approvedCount);
         pendingOrdersCount = Math.max(0, pendingCount);
     }
@@ -206,9 +245,16 @@ public class AutoPixExpansion extends PlaceholderExpansion {
     }
 
     public static void updateSinglePlayerStats(String playerName, int approvedOrders, double totalSpent) {
+        updateSinglePlayerStats(
+                playerName,
+                approvedOrders,
+                Double.isFinite(totalSpent) ? BigDecimal.valueOf(totalSpent) : BigDecimal.ZERO);
+    }
+
+    public static void updateSinglePlayerStats(String playerName, int approvedOrders, BigDecimal totalSpent) {
         if (playerName == null) return;
         PLAYER_STATS_CACHE.put(
                 playerName.toLowerCase(Locale.ROOT),
-                new PlayerStats(Math.max(0, approvedOrders), Math.max(0.0, totalSpent)));
+                new PlayerStats(approvedOrders, totalSpent));
     }
 }

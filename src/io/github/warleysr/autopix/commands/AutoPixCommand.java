@@ -22,6 +22,7 @@ import io.github.warleysr.autopix.MSG;
 import io.github.warleysr.autopix.OrderManager;
 import io.github.warleysr.autopix.SoundManager;
 import io.github.warleysr.autopix.TimeManager;
+import io.github.warleysr.autopix.api.OrderStatus;
 import io.github.warleysr.autopix.domain.DonorInfo;
 import io.github.warleysr.autopix.domain.Order;
 import io.github.warleysr.autopix.domain.PixData;
@@ -29,7 +30,6 @@ import io.github.warleysr.autopix.events.AutoPixEventDispatcher;
 import io.github.warleysr.autopix.events.PaymentCancelledEvent;
 import io.github.warleysr.autopix.inventory.InventoryManager;
 import io.github.warleysr.autopix.mercadopago.MPValidator;
-import io.github.warleysr.autopix.mercadopago.MercadoPagoAPI;
 
 public class AutoPixCommand implements CommandExecutor, TabCompleter {
 
@@ -47,7 +47,12 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
                     MSG.sendMessage(sender, "in-game");
                     return false;
                 }
-                InventoryManager.openInfo((Player) sender);
+                Player p = (Player) sender;
+                if (!p.hasPermission("autopix.use")) {
+                    MSG.sendMessage(p, "sem-permissao");
+                    return false;
+                }
+                InventoryManager.openInfo(p);
                 return true;
             } else if (sub.equals("historico") || sub.equals("history") || sub.equals("pedidos")) {
                 if (!(sender instanceof Player)) {
@@ -91,7 +96,12 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
                         MSG.sendMessage(sender, "ajuda-lista");
                         return false;
                     }
-                    if (!TimeManager.canExecute(plugin, (Player) sender, "list")) {
+                    Player p = (Player) sender;
+                    if (!p.hasPermission("autopix.use")) {
+                        MSG.sendMessage(p, "sem-permissao");
+                        return false;
+                    }
+                    if (!TimeManager.canExecute(plugin, p, "list")) {
                         return false;
                     }
                     sendOrderList(sender, sender.getName());
@@ -109,15 +119,20 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
                     return false;
                 }
                 Player player = (Player) sender;
-                if (plugin.getConfig().getBoolean("automatico.ativado")) {
+                if (!player.hasPermission("autopix.use")) {
+                    MSG.sendMessage(player, "sem-permissao");
                     return false;
+                }
+                if (plugin != null && plugin.getConfig().getBoolean("automatico.ativado", true)) {
+                    MSG.sendMessage(player, "validar-modo-automatico");
+                    return true;
                 }
                 if (args.length == 1) {
                     MSG.sendMessage(player, "ajuda-validar");
                     return false;
                 }
                 String pixId = args[1].trim();
-                if (pixId.length() != 32 || pixId.charAt(0) != 'E') {
+                if (!pixId.matches("^[Ee][A-Za-z0-9]{31}$")) {
                     MSG.sendMessage(player, "pix-invalido");
                     SoundManager.play(player, SoundManager.PAYMENT_REJECTED);
                     return false;
@@ -136,6 +151,10 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
                     return false;
                 }
                 Player p = (Player) sender;
+                if (!p.hasPermission("autopix.use")) {
+                    MSG.sendMessage(p, "sem-permissao");
+                    return false;
+                }
                 if (!TimeManager.canExecute(plugin, p, "cancel")) {
                     return false;
                 }
@@ -143,26 +162,22 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
                     @Override
                     public void run() {
                         Order order = OrderManager.getLastOrder(p.getName());
-                        if (order == null || order.isValidated()) {
+                        if (order == null || order.isValidated()
+                                || (order.getStatus() != OrderStatus.CREATED
+                                    && order.getStatus() != OrderStatus.PENDING
+                                    && order.getStatus() != OrderStatus.PAYMENT_PENDING)) {
                             MSG.sendMessage(p, "sem-pedido-pendente");
                             return;
                         }
 
                         PixData pd = OrderManager.getPixData(order);
-                        if (pd == null || !pd.isPending()) {
+                        if (pd != null && !pd.isPending()) {
                             MSG.sendMessage(p, "sem-pedido-pendente");
                             return;
                         }
 
                         try {
-                            boolean cancelled = MercadoPagoAPI.cancelPayment(plugin, pd.getPaymentId());
-                            if (!cancelled) {
-                                MSG.sendMessage(p, "erro-cancelar");
-                                SoundManager.play(p, SoundManager.CONNECTION_ERROR);
-                                return;
-                            }
-
-                            if (!OrderManager.cancelPendingPixData(pd)) {
+                            if (!OrderManager.cancelOrder(order.getId(), "cancelled_by_player")) {
                                 MSG.sendMessage(p, "erro-cancelar");
                                 SoundManager.play(p, SoundManager.CONNECTION_ERROR);
                                 return;
@@ -180,8 +195,9 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
 
                                 AutoPixEventDispatcher.dispatch(new PaymentCancelledEvent(
                                         order.getId(), order.getPlayer(), p.getUniqueId(),
-                                        order.getProduct(), order.getPrice(), pd.getPaymentId(),
-                                        "cancelled", "manual"));
+                                        order.getProduct(), order.getTotal().doubleValue(),
+                                        pd != null ? pd.getPaymentId() : null,
+                                        "cancelled", "cancelled_by_player"));
                             });
                         } catch (Exception e) {
                             plugin.getLogger().warning("Erro ao cancelar pedido de " + p.getName() + ": " + e.getMessage());
@@ -200,8 +216,15 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
                 MSG.sendMessage(sender, "reload-executado");
                 return true;
             } else if (sub.equals("top")) {
-                if (sender instanceof Player && !TimeManager.canExecute(plugin, (Player) sender, "top")) {
-                    return false;
+                if (sender instanceof Player) {
+                    Player p = (Player) sender;
+                    if (!p.hasPermission("autopix.use")) {
+                        MSG.sendMessage(p, "sem-permissao");
+                        return false;
+                    }
+                    if (!TimeManager.canExecute(plugin, p, "top")) {
+                        return false;
+                    }
                 }
 
                 Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
@@ -217,7 +240,7 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
                     for (DonorInfo info : topDonors) {
                         message.append(MSG.getMessage("corpo-top")
                                 .replace("{doador}", info.getDonor())
-                                .replace("{total}", String.format(Locale.ROOT, "%.2f", info.getTotal()).replace('.', ',')));
+                                .replace("{total}", String.format(Locale.ROOT, "%.2f", info.getTotalDecimal()).replace('.', ',')));
                         message.append("\n");
                     }
                     message.append("\n");
@@ -254,7 +277,7 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
                 message.append(MSG.getMessage("corpo")
                         .replace("{id}", Integer.toString(ord.getId()))
                         .replace("{data}", DATE_FORMAT.format(Instant.ofEpochMilli(ord.getCreated().getTime())))
-                        .replace("{preco}", String.format(Locale.ROOT, "%.2f", ord.getPrice()).replace('.', ','))
+                        .replace("{preco}", String.format(Locale.ROOT, "%.2f", ord.getTotal()).replace('.', ','))
                         .replace("{produto}", ord.getProduct())
                         .replace("{status}", getPrettyStatus(status)));
                 message.append("\n");
@@ -294,7 +317,9 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
             subcommands.add("carrinho");
             subcommands.add("cancelar");
             subcommands.add("top");
-            if (!AutoPix.getInstance().getConfig().getBoolean("automatico.ativado", true)) {
+            AutoPix plugin = AutoPix.getInstance();
+            if (plugin != null && plugin.getConfig() != null
+                    && !plugin.getConfig().getBoolean("automatico.ativado", true)) {
                 subcommands.add("validar");
             }
             if (sender.hasPermission("autopix.admin")) {
@@ -303,6 +328,16 @@ public class AutoPixCommand implements CommandExecutor, TabCompleter {
             String prefix = args[0].toLowerCase(Locale.ROOT);
             subcommands.removeIf(s -> !s.startsWith(prefix));
             return subcommands;
+        }
+        if (args.length == 2 && args[0].equalsIgnoreCase("lista") && sender.hasPermission("autopix.admin")) {
+            List<String> players = new ArrayList<>();
+            String prefix = args[1].toLowerCase(Locale.ROOT);
+            for (Player online : Bukkit.getOnlinePlayers()) {
+                if (online.getName().toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                    players.add(online.getName());
+                }
+            }
+            return players;
         }
         return Collections.emptyList();
     }

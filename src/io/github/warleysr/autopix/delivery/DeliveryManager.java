@@ -2,6 +2,7 @@ package io.github.warleysr.autopix.delivery;
 
 import java.awt.image.BufferedImage;
 import java.io.InputStream;
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -29,6 +30,7 @@ import io.github.warleysr.autopix.AutoPix;
 import io.github.warleysr.autopix.MSG;
 import io.github.warleysr.autopix.OrderManager;
 import io.github.warleysr.autopix.SoundManager;
+import io.github.warleysr.autopix.api.OrderStatus;
 import io.github.warleysr.autopix.discord.DiscordNotifier;
 import io.github.warleysr.autopix.domain.Order;
 import io.github.warleysr.autopix.domain.OrderItem;
@@ -67,7 +69,11 @@ public final class DeliveryManager {
 
     private static Executor defaultAsyncExecutor(AutoPix ap) {
         return task -> {
-            if (ap != null && ap.isEnabled() && Bukkit.getServer() != null) {
+            if (task == null) return;
+            if (ap != null && !ap.isEnabled()) {
+                return;
+            }
+            if (ap != null && Bukkit.getServer() != null) {
                 Bukkit.getScheduler().runTaskAsynchronously(ap, task);
             } else {
                 task.run();
@@ -77,10 +83,14 @@ public final class DeliveryManager {
 
     private static Executor defaultMainThreadExecutor(AutoPix ap) {
         return task -> {
-            if (ap != null && ap.isEnabled() && Bukkit.getServer() != null && !Bukkit.isPrimaryThread()) {
-                Bukkit.getScheduler().runTask(ap, task);
-            } else {
+            if (task == null) return;
+            if (ap != null && !ap.isEnabled()) {
+                return;
+            }
+            if (Bukkit.getServer() == null || Bukkit.isPrimaryThread()) {
                 task.run();
+            } else if (ap != null) {
+                Bukkit.getScheduler().runTask(ap, task);
             }
         };
     }
@@ -152,9 +162,10 @@ public final class DeliveryManager {
                     final Player finalPlayer = onlinePlayer;
                     final UUID finalUuid = finalPlayer != null ? finalPlayer.getUniqueId() : resolvedUuid;
 
+                    double eventAmount = order.getTotal() != null ? order.getTotal().doubleValue() : order.getPrice();
                     AutoPixEventDispatcher.dispatch(new PaymentApprovedEvent(
                             order.getId(), order.getPlayer(), finalUuid,
-                            order.getProduct(), order.getPrice(), paymentId, transactionId,
+                            order.getProduct(), eventAmount, paymentId, transactionId,
                             finalDeliveryItems));
 
                     if (!isOnline) {
@@ -828,15 +839,35 @@ public final class DeliveryManager {
         AutoPix ap = AutoPix.getInstance();
         UUID playerUuid = player.getUniqueId();
         String playerName = player.getName();
+        Executor asyncExec = defaultAsyncExecutor(ap);
+        Executor mainExec = defaultMainThreadExecutor(ap);
+        Consumer<String> bukkitCommandRunner = rendered -> {
+            if (Bukkit.getServer() != null) {
+                boolean dispatched = Bukkit.dispatchCommand(Bukkit.getConsoleSender(), rendered);
+                if (!dispatched) {
+                    throw new IllegalStateException("Comando de recompensa rejeitado pelo console: " + rendered);
+                }
+            }
+        };
 
         Runnable task = () -> {
             List<Integer> pendingOrders = findPendingOrderIdsForPlayer(playerUuid, playerName);
+            if (!pendingOrders.isEmpty() && ap != null && ap.isEnabled() && Bukkit.getServer() != null) {
+                mainExec.execute(() -> {
+                    if (player.isOnline()) {
+                        InventoryManager.removeUnpaidMaps(player);
+                    }
+                });
+            }
             for (Integer orderId : pendingOrders) {
                 Order order = OrderManager.getOrderById(orderId);
                 if (order == null || !order.isValidated()) continue;
+                OrderStatus status = order.getStatus();
+                if (status == OrderStatus.REFUNDED || status == OrderStatus.CANCELLED || status == OrderStatus.EXPIRED) {
+                    continue;
+                }
                 List<OrderItem> items = OrderManager.getOrderItems(orderId);
-                PixData pd = OrderManager.getPixData(order);
-                deliverApprovedOrder(ap, order, items, pd != null ? pd.getPaymentId() : null, order.getTransaction());
+                processOrderDeliveryItemsAsync(order, items, playerUuid, asyncExec, mainExec, bukkitCommandRunner);
             }
         };
 
@@ -1248,7 +1279,8 @@ public final class DeliveryManager {
             try (ResultSet rs = check.executeQuery()) {
                 if (rs.next() && rs.getInt("remaining") == 0) {
                     try (PreparedStatement updOrder = connection.prepareStatement(
-                            "UPDATE autopix_orders SET status = 'DELIVERED' WHERE id = ? AND status = 'PAID';")) {
+                            "UPDATE autopix_orders SET status = 'DELIVERED', updated_at = CURRENT_TIMESTAMP "
+                                    + "WHERE id = ? AND UPPER(status) IN ('PAID', 'DELIVERING');")) {
                         updOrder.setInt(1, orderId);
                         updOrder.executeUpdate();
                     }
@@ -1284,12 +1316,14 @@ public final class DeliveryManager {
 
     private static void executeItemCommands(String playerName, OrderItem item, Consumer<String> commandExecutor) {
         if (item.getCommands() == null || commandExecutor == null) return;
+        BigDecimal lineTotal = item.getLineTotalDecimal() != null ? item.getLineTotalDecimal() : BigDecimal.ZERO;
+        String formattedPrice = String.format(Locale.ROOT, "%.2f", lineTotal).replace('.', ',');
         for (String command : item.getCommands()) {
             String rendered = command
                     .replace("{player}", playerName)
                     .replace("{produto}", item.getProduct())
                     .replace("{quantidade}", Integer.toString(item.getQuantity()))
-                    .replace("{preco}", String.format(Locale.ROOT, "%.2f", item.getLineTotal()).replace('.', ','))
+                    .replace("{preco}", formattedPrice)
                     .replace("{duracao}", item.getDuration() != null ? item.getDuration() : "")
                     .replace('&', '\u00a7');
             commandExecutor.accept(rendered);
@@ -1318,10 +1352,12 @@ public final class DeliveryManager {
                 InventoryManager.removeUnpaidMaps(p);
             }
         } catch (Exception ex) {
-            ap.getLogger().warning("Nao foi possivel atualizar mapa de sucesso para " + p.getName() + ": " + ex.getMessage());
+            ap.getLogger().warning("Nao foi possivel atualizar mapa de sucesso para " + p.getName() + ": "
+                    + OrderManager.redactSensitive(ex.getMessage()));
         }
 
-        String formattedPrice = String.format(Locale.ROOT, "%.2f", order.getPrice()).replace('.', ',');
+        BigDecimal totalDec = order.getTotal() != null ? order.getTotal() : BigDecimal.ZERO;
+        String formattedPrice = String.format(Locale.ROOT, "%.2f", totalDec).replace('.', ',');
         SoundManager.play(p, SoundManager.PAYMENT_APPROVED);
         MSG.sendTitle(p, "titulo-aprovado", "subtitulo-aprovado", 10, 70, 20,
                 "{produto}", order.getProduct(),

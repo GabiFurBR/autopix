@@ -1,13 +1,18 @@
 package io.github.warleysr.autopix.inventory;
 
 import java.awt.image.BufferedImage;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
@@ -20,6 +25,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
@@ -33,6 +39,9 @@ import org.bukkit.scheduler.BukkitRunnable;
 import io.github.warleysr.autopix.AutoPix;
 import io.github.warleysr.autopix.MSG;
 import io.github.warleysr.autopix.api.AutoPixAPI;
+import io.github.warleysr.autopix.api.OrderStatus;
+import io.github.warleysr.autopix.api.Payment;
+import io.github.warleysr.autopix.api.PaymentStatus;
 import io.github.warleysr.autopix.cart.CartManager;
 import io.github.warleysr.autopix.OrderManager;
 import io.github.warleysr.autopix.SoundManager;
@@ -52,16 +61,50 @@ import io.github.warleysr.autopix.qrcode.PixGenerator;
 
 public class InventoryListener implements Listener {
 
-    private static final Map<String, String> BUYING_MENU = new ConcurrentHashMap<>();
-    private static final Map<String, Integer> BUYING_SLOT = new ConcurrentHashMap<>();
-    private static final Map<String, Float> DISCOUNT_PRICES = new ConcurrentHashMap<>();
-    private static final Map<String, String> APPLIED_COUPON_NAME = new ConcurrentHashMap<>();
-    private static final Map<String, Integer> APPLIED_COUPON_PCT = new ConcurrentHashMap<>();
+    private static final class PendingConfirmationSession {
+        final String menu;
+        final int slot;
+        final OrderProduct product;
+        final BigDecimal finalPrice;
+        final String appliedCoupon;
+        final int discountPercent;
+
+        PendingConfirmationSession(String menu, int slot, OrderProduct product,
+                                   BigDecimal finalPrice, String appliedCoupon, int discountPercent) {
+            this.menu = menu;
+            this.slot = slot;
+            this.product = product;
+            this.finalPrice = finalPrice;
+            this.appliedCoupon = appliedCoupon;
+            this.discountPercent = discountPercent;
+        }
+    }
+
+    private static final BigDecimal MIN_ORDER_TOTAL = new BigDecimal("0.01");
+    private static final Map<String, PendingConfirmationSession> PENDING_CONFIRMATIONS = new ConcurrentHashMap<>();
     private static final Set<String> SET_DISCOUNT = ConcurrentHashMap.newKeySet();
     private static final Set<String> SET_CART_COUPON = ConcurrentHashMap.newKeySet();
     private static final Map<String, Long> LAST_CLICK_MS = new ConcurrentHashMap<>();
 
     private static final DateTimeFormatter COUPON_DATE_FORMAT = DateTimeFormatter.ofPattern("dd/MM/yyyy");
+
+    @SuppressWarnings("deprecation")
+    @EventHandler
+    public void onDrag(InventoryDragEvent e) {
+        Inventory topInv = e.getView().getTopInventory();
+        if (topInv == null) return;
+        InventoryHolder holder = topInv.getHolder();
+        if (holder instanceof AutoPixInventoryHolder) {
+            e.setCancelled(true);
+            return;
+        }
+        String title = e.getView().getTitle();
+        if (InventoryManager.getMenuByTitle(title) != null
+                || title.equals(InventoryManager.getConfirmTitle())
+                || title.equals(InventoryManager.getHistoryTitle())) {
+            e.setCancelled(true);
+        }
+    }
 
     @SuppressWarnings("deprecation")
     @EventHandler
@@ -94,7 +137,7 @@ public class InventoryListener implements Listener {
             if (e.getCurrentItem() == null || e.getCurrentItem().getType() == Material.AIR) return;
             if (isClickDebounced(playerKey)) return;
 
-            if (e.getSlot() == InventoryManager.getHistoryButtonSlot()) {
+            if (InventoryManager.isHistoryButton(menu, e.getSlot())) {
                 InventoryManager.openHistoryMenu(p);
                 return;
             }
@@ -106,13 +149,28 @@ public class InventoryListener implements Listener {
             final OrderProduct op = InventoryManager.getOrderProduct(menu, e.getSlot());
             if (op == null) return;
 
+            if (e.isRightClick()) {
+                BigDecimal basePrice = op.getPriceDecimal();
+                if (!PixGenerator.isValidCurrencyAmount(basePrice)) {
+                    p.sendMessage("§b[BetterAutoPix] §cProduto com preço inválido para compra.");
+                    SoundManager.play(p, SoundManager.PAYMENT_REJECTED);
+                    return;
+                }
+                PendingConfirmationSession session = new PendingConfirmationSession(
+                        menu, e.getSlot(), op, basePrice, null, 0);
+                PENDING_CONFIRMATIONS.put(playerKey, session);
+                InventoryManager.openConfirmation(p, menu, e.getSlot(), op, basePrice, null, 0);
+                SoundManager.play(p, SoundManager.SELECT_PRODUCT);
+                return;
+            }
+
             if (!CartManager.add(p, menu, e.getSlot(), 1)) {
-                p.sendMessage("§b[AutoPix] §cNão foi possível adicionar este produto ao carrinho.");
+                p.sendMessage("§b[BetterAutoPix] §cNão foi possível adicionar este produto ao carrinho.");
                 SoundManager.play(p, SoundManager.PAYMENT_REJECTED);
                 return;
             }
             SoundManager.play(p, SoundManager.SELECT_PRODUCT);
-            p.sendMessage("§b[AutoPix] §a" + op.getProduct()
+            p.sendMessage("§b[BetterAutoPix] §a" + op.getProduct()
                     + " §7foi adicionado ao carrinho. §e/pix carrinho");
         } else if (isCartMenu) {
             e.setCancelled(true);
@@ -163,11 +221,18 @@ public class InventoryListener implements Listener {
             if (isClickDebounced(playerKey)) return;
 
             if (e.getSlot() == InventoryManager.getCancelSlot()) {
+                PENDING_CONFIRMATIONS.remove(playerKey);
                 p.closeInventory();
                 SoundManager.play(p, SoundManager.SELECT_PRODUCT);
                 return;
             }
             if (e.getSlot() == InventoryManager.getDiscountSlot()) {
+                PendingConfirmationSession session = resolveConfirmationSession(apHolder, playerKey);
+                if (session == null || session.product == null) {
+                    p.closeInventory();
+                    return;
+                }
+                PENDING_CONFIRMATIONS.put(playerKey, session);
                 p.closeInventory();
                 SET_DISCOUNT.add(playerKey);
                 SoundManager.play(p, SoundManager.SELECT_PRODUCT);
@@ -178,19 +243,31 @@ public class InventoryListener implements Listener {
 
             p.closeInventory();
 
-            if (p.getInventory().getItemInHand().getType() != Material.AIR
-                    && !InventoryManager.isPaymentMap(p.getInventory().getItemInHand())) {
-                MSG.sendMessage(p, "mao-vazia");
+            PendingConfirmationSession session = resolveConfirmationSession(apHolder, playerKey);
+            PENDING_CONFIRMATIONS.remove(playerKey);
+            if (session == null || session.product == null) return;
+
+            final String selectedMenu = session.menu;
+            final OrderProduct op = (session.menu != null && session.slot >= 0)
+                    ? (InventoryManager.getOrderProduct(session.menu, session.slot) != null
+                        ? InventoryManager.getOrderProduct(session.menu, session.slot)
+                        : session.product)
+                    : session.product;
+            if (op == null) return;
+
+            final BigDecimal subtotal = op.getPriceDecimal();
+            BigDecimal computedFinal = session.finalPrice != null ? session.finalPrice.setScale(2, RoundingMode.HALF_UP) : subtotal;
+            if (subtotal.compareTo(MIN_ORDER_TOTAL) >= 0 && computedFinal.compareTo(MIN_ORDER_TOTAL) < 0) {
+                computedFinal = MIN_ORDER_TOTAL;
+            }
+            if (!PixGenerator.isValidCurrencyAmount(computedFinal)) {
+                MSG.sendMessage(p, "erro");
                 SoundManager.play(p, SoundManager.PAYMENT_REJECTED);
                 return;
             }
-
-            String selectedMenu = BUYING_MENU.get(playerKey);
-            Integer selectedSlot = BUYING_SLOT.get(playerKey);
-            if (selectedMenu == null || selectedSlot == null) return;
-
-            final OrderProduct op = InventoryManager.getOrderProduct(selectedMenu, selectedSlot);
-            if (op == null) return;
+            final BigDecimal finalPrice = computedFinal;
+            final BigDecimal discountAmount = subtotal.subtract(finalPrice).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+            final String appliedCoupon = session.appliedCoupon;
 
             if (!OrderManager.tryAcquireCreateLock(p.getName())) {
                 MSG.sendMessage(p, "processando-pedido");
@@ -203,27 +280,57 @@ public class InventoryListener implements Listener {
             }
 
             SoundManager.play(p, SoundManager.CONFIRM_PURCHASE);
-            final float price = OrderManager.roundPrice(DISCOUNT_PRICES.getOrDefault(playerKey, op.getPrice()));
             final AutoPix plugin = AutoPix.getInstance();
+            if (plugin == null) {
+                OrderManager.releaseCreateLock(p.getName());
+                return;
+            }
+            final UUID playerUuid = p.getUniqueId();
+            final String playerName = p.getName();
+            final String idempotencyKey = "confirm_" + playerUuid + "_" + System.nanoTime();
+            final List<OrderItem> orderItems = Collections.singletonList(new OrderItem(
+                    op.getProduct(),
+                    "default",
+                    op.getProduct(),
+                    null,
+                    selectedMenu != null ? selectedMenu : "general",
+                    "ONE_TIME",
+                    null,
+                    "BRL",
+                    1,
+                    subtotal,
+                    finalPrice,
+                    "autopix",
+                    null,
+                    null,
+                    op.getPreCommands(),
+                    op.getCommands()
+            ));
 
             new BukkitRunnable() {
                 @Override
                 public void run() {
                     PixData createdPixData = null;
+                    boolean automaticMode = plugin.getConfig().getBoolean("automatico.ativado", true);
+                    boolean orderPersisted = false;
                     try {
-                        boolean automaticMode = plugin.getConfig().getBoolean("automatico.ativado", true);
                         boolean generateMap = plugin.getConfig().getBoolean("pix.mapa", true);
+                        int maxMinutes = Math.max(1, plugin.getConfig().getInt("mapa.tempo-pagar", 30));
+                        Instant expiresAt = Instant.now().plusSeconds(maxMinutes * 60L);
 
                         String qrPayload;
+                        String paymentId;
                         if (automaticMode) {
-                            Order lastOrder = OrderManager.getLastOrder(p.getName());
-                            if (lastOrder != null && !lastOrder.isValidated()) {
+                            Order lastOrder = OrderManager.getLastOrder(playerName);
+                            if (lastOrder != null && !lastOrder.isValidated()
+                                    && (lastOrder.getStatus() == OrderStatus.CREATED
+                                    || lastOrder.getStatus() == OrderStatus.PENDING
+                                    || lastOrder.getStatus() == OrderStatus.PAYMENT_PENDING)) {
                                 PixData pd = OrderManager.getPixData(lastOrder);
-                                int maxMin = Math.max(1, plugin.getConfig().getInt("mapa.tempo-pagar", 30));
                                 long elapsedMin = TimeUnit.MILLISECONDS.toMinutes(
                                         Math.max(0L, System.currentTimeMillis() - lastOrder.getCreated().getTime()));
-                                if (pd != null && pd.isPending() && elapsedMin < maxMin) {
-                                    TimeManager.resetDelay(p.getName(), "create");
+                                if (pd != null && pd.isPending() && elapsedMin < maxMinutes) {
+                                    TimeManager.resetDelay(playerName, "create");
                                     MSG.sendMessage(p, "cancelar-primeiro");
                                     SoundManager.play(p, SoundManager.PAYMENT_REJECTED);
                                     return;
@@ -232,31 +339,46 @@ public class InventoryListener implements Listener {
 
                             MSG.sendMessage(p, "criando-mapa");
                             MSG.sendActionBar(p, "actionbar-gerando", "{produto}", op.getProduct());
-                            createdPixData = MercadoPagoAPI.createPixPayment(plugin, p, op, price);
+                            createdPixData = MercadoPagoAPI.createPixPayment(
+                                    plugin, playerName, op.getProduct(), finalPrice, idempotencyKey);
                             if (createdPixData == null) {
-                                TimeManager.resetDelay(p.getName(), "create");
+                                TimeManager.resetDelay(playerName, "create");
+                                MSG.sendMessage(p, "erro");
+                                SoundManager.play(p, SoundManager.CONNECTION_ERROR);
                                 return;
                             }
                             qrPayload = createdPixData.getQrCode();
+                            paymentId = createdPixData.getPaymentId();
                         } else {
                             MSG.sendMessage(p, "criando-mapa");
                             MSG.sendActionBar(p, "actionbar-gerando", "{produto}", op.getProduct());
                             qrPayload = PixGenerator.generatePayload(
-                                    AutoPix.getPixKey(), AutoPix.getPixName(), op.getProduct(), price);
+                                    AutoPix.getPixKey(), AutoPix.getPixName(), op.getProduct(), finalPrice);
+                            paymentId = "manual_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+                            if (qrPayload != null && !qrPayload.trim().isEmpty()) {
+                                createdPixData = new PixData(paymentId, qrPayload);
+                            }
                         }
 
                         if (qrPayload == null || qrPayload.trim().isEmpty()) {
-                            TimeManager.resetDelay(p.getName(), "create");
+                            TimeManager.resetDelay(playerName, "create");
+                            if (createdPixData != null && automaticMode) {
+                                try {
+                                    MercadoPagoAPI.cancelPayment(plugin, createdPixData.getPaymentId());
+                                } catch (Exception ignored) {
+                                }
+                            }
                             MSG.sendMessage(p, "erro");
                             SoundManager.play(p, SoundManager.CONNECTION_ERROR);
                             return;
                         }
 
-                        Order ord = OrderManager.createOrderWithPixData(
-                                p.getName(), op.getProduct(), price, createdPixData);
+                        Order ord = OrderManager.createOrderDetailed(
+                                playerName, playerUuid, op.getProduct(), finalPrice, subtotal,
+                                discountAmount, appliedCoupon, expiresAt, createdPixData, orderItems, idempotencyKey);
                         if (ord == null) {
-                            TimeManager.resetDelay(p.getName(), "create");
-                            if (createdPixData != null) {
+                            TimeManager.resetDelay(playerName, "create");
+                            if (createdPixData != null && automaticMode) {
                                 try {
                                     MercadoPagoAPI.cancelPayment(plugin, createdPixData.getPaymentId());
                                 } catch (Exception cancelEx) {
@@ -269,25 +391,31 @@ public class InventoryListener implements Listener {
                             return;
                         }
 
+                        Payment payment = new Payment(
+                                paymentId, paymentId, PaymentStatus.PENDING,
+                                qrPayload, qrPayload, null, expiresAt);
+                        OrderManager.savePayment(payment, ord.getId(), finalPrice);
+                        orderPersisted = true;
                         OrderManager.refreshStatsCacheAsync(plugin);
 
                         final BufferedImage qr = (automaticMode || generateMap)
                                 ? ImageCreator.generateQR(qrPayload)
                                 : null;
                         final String finalPaymentId = createdPixData != null ? createdPixData.getPaymentId() : null;
-                        final int maxMinutes = Math.max(1, plugin.getConfig().getInt("mapa.tempo-pagar", 30));
+                        final OrderProduct mapProduct = new OrderProduct(
+                                op.getProduct(), finalPrice, op.getIcon(), op.getPreCommands(), op.getCommands());
 
                         new BukkitRunnable() {
                             @Override
                             public void run() {
                                 for (String preCmd : op.getPreCommands()) {
                                     Bukkit.dispatchCommand(Bukkit.getConsoleSender(),
-                                            preCmd.replace("{player}", p.getName()));
+                                            preCmd.replace("{player}", playerName));
                                 }
 
                                 if (p.isOnline()) {
                                     if ((automaticMode || generateMap) && qr != null) {
-                                        ItemStack map = ImageCreator.generateMap(qr, p, op);
+                                        ItemStack map = ImageCreator.generateMap(qr, p, mapProduct);
                                         if (!InventoryManager.deliverPaymentMapSafely(p, map)) {
                                             MSG.sendMessage(p, "mao-vazia");
                                         }
@@ -303,19 +431,25 @@ public class InventoryListener implements Listener {
                                 }
 
                                 AutoPixEventDispatcher.dispatch(new OrderCreatedEvent(
-                                        ord.getId(), ord.getPlayer(), p.getUniqueId(),
-                                        ord.getProduct(), ord.getPrice(), finalPaymentId,
-                                        "pending", ord.getCreated().getTime()));
+                                        ord.getId(), ord.getPlayer(), playerUuid,
+                                        ord.getProduct(), ord.getTotal().doubleValue(), finalPaymentId,
+                                        "pending", ord.getCreated().getTime(), qrPayload, orderItems));
                             }
                         }.runTask(plugin);
 
                     } catch (Exception ex) {
-                        TimeManager.resetDelay(p.getName(), "create");
-                        plugin.getLogger().warning("Erro ao gerar pedido PIX para " + p.getName() + ": " + ex.getMessage());
+                        if (!orderPersisted && createdPixData != null && automaticMode) {
+                            try {
+                                MercadoPagoAPI.cancelPayment(plugin, createdPixData.getPaymentId());
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        TimeManager.resetDelay(playerName, "create");
+                        plugin.getLogger().warning("Erro ao gerar pedido PIX para " + playerName + ": " + ex.getMessage());
                         MSG.sendMessage(p, "erro");
                         SoundManager.play(p, SoundManager.CONNECTION_ERROR);
                     } finally {
-                        OrderManager.releaseCreateLock(p.getName());
+                        OrderManager.releaseCreateLock(playerName);
                     }
                 }
             }.runTaskAsynchronously(plugin);
@@ -336,25 +470,88 @@ public class InventoryListener implements Listener {
             }
 
             if (e.getSlot() >= 0 && e.getSlot() < 27 && e.getCurrentItem().getType() == Material.CLOCK) {
+                Integer clickedOrderId = apHolder != null ? apHolder.getHistoryOrderId(e.getSlot()) : null;
+                if (clickedOrderId == null) return;
+                AutoPix plugin = AutoPix.getInstance();
+                if (plugin == null) return;
+
                 if (e.isShiftClick()) {
                     p.closeInventory();
-                    p.performCommand("pix cancelar");
+                    if (!TimeManager.canExecute(plugin, p, "cancel")) {
+                        return;
+                    }
+                    Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                        Order targetOrder = OrderManager.getOrderById(clickedOrderId);
+                        if (targetOrder == null || targetOrder.isValidated()
+                                || !isOrderOwnedByPlayer(targetOrder, p)
+                                || (targetOrder.getStatus() != OrderStatus.CREATED
+                                    && targetOrder.getStatus() != OrderStatus.PENDING
+                                    && targetOrder.getStatus() != OrderStatus.PAYMENT_PENDING)) {
+                            MSG.sendMessage(p, "sem-pedido-pendente");
+                            return;
+                        }
+                        PixData pd = OrderManager.getPixData(targetOrder);
+                        if (!OrderManager.cancelOrder(targetOrder.getId(), "cancelled_by_player")) {
+                            MSG.sendMessage(p, "erro-cancelar");
+                            SoundManager.play(p, SoundManager.CONNECTION_ERROR);
+                            return;
+                        }
+                        OrderManager.refreshStatsCacheAsync(plugin);
+                        TimeManager.resetDelay(p.getName(), "create");
+                        Bukkit.getScheduler().runTask(plugin, () -> {
+                            InventoryManager.removeUnpaidMaps(p);
+                            SoundManager.play(p, SoundManager.PAYMENT_CANCELLED);
+                            MSG.sendActionBar(p, "actionbar-cancelado");
+                            MSG.sendMessage(p, "cancelado");
+                            InventoryManager.refreshOpenInventory(p);
+                            AutoPixEventDispatcher.dispatch(new PaymentCancelledEvent(
+                                    targetOrder.getId(), targetOrder.getPlayer(), p.getUniqueId(),
+                                    targetOrder.getProduct(), targetOrder.getTotal().doubleValue(),
+                                    pd != null ? pd.getPaymentId() : null,
+                                    "cancelled", "cancelled_by_player"));
+                        });
+                    });
                 } else {
                     p.closeInventory();
-                    Bukkit.getScheduler().runTaskAsynchronously(AutoPix.getInstance(), () -> {
-                        Order lastOrder = OrderManager.getLastOrder(p.getName());
-                        if (lastOrder != null && !lastOrder.isValidated()) {
-                            PixData pd = OrderManager.getPixData(lastOrder);
+                    Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                        Order targetOrder = OrderManager.getOrderById(clickedOrderId);
+                        if (targetOrder != null && !targetOrder.isValidated()
+                                && isOrderOwnedByPlayer(targetOrder, p)
+                                && (targetOrder.getStatus() == OrderStatus.CREATED
+                                    || targetOrder.getStatus() == OrderStatus.PENDING
+                                    || targetOrder.getStatus() == OrderStatus.PAYMENT_PENDING)) {
+                            PixData pd = OrderManager.getPixData(targetOrder);
                             if (pd != null && pd.isPending()) {
-                                InventoryManager.restorePendingMapToPlayer(p, lastOrder, pd);
+                                InventoryManager.restorePendingMapToPlayer(p, targetOrder, pd);
                             }
                         }
                     });
                 }
             }
-        } else if (InventoryManager.isPaymentMap(e.getCurrentItem())) {
+        } else if (InventoryManager.isPaymentMap(e.getCurrentItem()) || InventoryManager.isPaymentMap(e.getCursor())) {
             e.setCancelled(true);
         }
+    }
+
+    private static PendingConfirmationSession resolveConfirmationSession(AutoPixInventoryHolder apHolder, String playerKey) {
+        if (apHolder != null && apHolder.getConfirmProduct() != null) {
+            return new PendingConfirmationSession(
+                    apHolder.getConfirmMenu(),
+                    apHolder.getConfirmSlot(),
+                    apHolder.getConfirmProduct(),
+                    apHolder.getConfirmFinalPrice(),
+                    apHolder.getConfirmCoupon(),
+                    apHolder.getConfirmDiscountPercent());
+        }
+        return PENDING_CONFIRMATIONS.get(playerKey);
+    }
+
+    private static boolean isOrderOwnedByPlayer(Order order, Player player) {
+        if (order == null || player == null) return false;
+        if (order.getPlayerUuid() != null && order.getPlayerUuid().equals(player.getUniqueId())) {
+            return true;
+        }
+        return order.getPlayer() != null && order.getPlayer().equalsIgnoreCase(player.getName());
     }
 
     @EventHandler
@@ -445,7 +642,7 @@ public class InventoryListener implements Listener {
                 List<OrderItem> savedItems = OrderManager.getOrderItems(order.getId());
                 OrderProduct op = savedItems.isEmpty()
                         ? InventoryManager.getProductByOrder(order)
-                        : new OrderProduct(order.getProduct(), order.getPrice(), null,
+                        : new OrderProduct(order.getProduct(), order.getTotal(), null,
                                 java.util.Collections.emptyList(), java.util.Collections.emptyList());
                 if (op == null) return;
 
@@ -491,6 +688,7 @@ public class InventoryListener implements Listener {
         Player p = e.getPlayer();
         String playerKey = p.getName().toLowerCase(Locale.ROOT);
         OrderManager.markPlayerOffline(p.getName());
+        PENDING_CONFIRMATIONS.remove(playerKey);
         SET_DISCOUNT.remove(playerKey);
         SET_CART_COUPON.remove(playerKey);
         LAST_CLICK_MS.remove(playerKey);
@@ -562,11 +760,15 @@ public class InventoryListener implements Listener {
             int discount = Math.max(1, Math.min(99, cfg.getInt("cupons." + coupon + ".porcentagem", 0)));
             CartManager.applyDiscount(p, coupon, discount);
             SET_CART_COUPON.remove(playerKey);
-            p.sendMessage("§b[AutoPix] §aCupom " + coupon + " aplicado: -" + discount
-                    + "%. Total: §fR$ " + String.format(Locale.ROOT, "%.2f",
-                    CartManager.getTotal(p).doubleValue()).replace('.', ','));
+            final String totalFormatted = String.format(Locale.ROOT, "%.2f", CartManager.getTotal(p)).replace('.', ',');
             SoundManager.play(p, SoundManager.CONFIRM_PURCHASE);
-            Bukkit.getScheduler().runTask(AutoPix.getInstance(), () -> InventoryManager.openCartMenu(p));
+            Bukkit.getScheduler().runTask(AutoPix.getInstance(), () -> {
+                if (p.isOnline()) {
+                    p.sendMessage("§b[BetterAutoPix] §aCupom " + coupon + " aplicado: -" + discount
+                            + "%. Total: §fR$ " + totalFormatted);
+                    InventoryManager.openCartMenu(p);
+                }
+            });
             return;
         }
 
@@ -577,6 +779,7 @@ public class InventoryListener implements Listener {
         String rawCoupon = e.getMessage().trim();
         if (rawCoupon.equalsIgnoreCase("cancelar")) {
             SET_DISCOUNT.remove(playerKey);
+            PENDING_CONFIRMATIONS.remove(playerKey);
             MSG.sendMessage(p, "compra-cancelada");
             SoundManager.play(p, SoundManager.PAYMENT_CANCELLED);
             return;
@@ -590,15 +793,19 @@ public class InventoryListener implements Listener {
             return;
         }
 
-        String menu = BUYING_MENU.get(playerKey);
-        Integer slot = BUYING_SLOT.get(playerKey);
-        if (menu == null || slot == null) {
+        PendingConfirmationSession session = PENDING_CONFIRMATIONS.get(playerKey);
+        if (session == null || session.product == null) {
             SET_DISCOUNT.remove(playerKey);
             return;
         }
-        OrderProduct op = InventoryManager.getOrderProduct(menu, slot);
+        OrderProduct op = (session.menu != null && session.slot >= 0)
+                ? (InventoryManager.getOrderProduct(session.menu, session.slot) != null
+                    ? InventoryManager.getOrderProduct(session.menu, session.slot)
+                    : session.product)
+                : session.product;
         if (op == null) {
             SET_DISCOUNT.remove(playerKey);
+            PENDING_CONFIRMATIONS.remove(playerKey);
             return;
         }
 
@@ -626,15 +833,17 @@ public class InventoryListener implements Listener {
         }
 
         int discount = Math.max(1, Math.min(99, cfg.getInt("cupons." + matchedCoupon + ".porcentagem", 0)));
-        float newPrice = OrderManager.roundPrice((1.0 - (discount / 100.0)) * op.getPrice());
-        if (newPrice < 0.01f) {
-            newPrice = 0.01f;
+        BigDecimal subtotal = op.getPriceDecimal();
+        BigDecimal discountAmount = subtotal.multiply(BigDecimal.valueOf(discount))
+                .divide(BigDecimal.valueOf(100L), 2, RoundingMode.HALF_UP);
+        BigDecimal newPrice = subtotal.subtract(discountAmount).setScale(2, RoundingMode.HALF_UP);
+        if (subtotal.compareTo(MIN_ORDER_TOTAL) >= 0 && newPrice.compareTo(MIN_ORDER_TOTAL) < 0) {
+            newPrice = MIN_ORDER_TOTAL;
         }
 
         SET_DISCOUNT.remove(playerKey);
-        DISCOUNT_PRICES.put(playerKey, newPrice);
-        APPLIED_COUPON_NAME.put(playerKey, matchedCoupon);
-        APPLIED_COUPON_PCT.put(playerKey, discount);
+        PENDING_CONFIRMATIONS.put(playerKey, new PendingConfirmationSession(
+                session.menu, session.slot, op, newPrice, matchedCoupon, discount));
 
         String formattedValue = String.format(Locale.ROOT, "%.2f", newPrice).replace('.', ',');
         MSG.sendMessage(p, "cupom-aplicado",
@@ -643,13 +852,15 @@ public class InventoryListener implements Listener {
                 "{produto}", op.getProduct());
         SoundManager.play(p, SoundManager.CONFIRM_PURCHASE);
 
-        final float finalPrice = newPrice;
+        final BigDecimal finalPrice = newPrice;
         final String couponName = matchedCoupon;
         final int finalDiscount = discount;
         new BukkitRunnable() {
             @Override
             public void run() {
-                InventoryManager.openConfirmation(p, op, finalPrice, couponName, finalDiscount);
+                if (p.isOnline()) {
+                    InventoryManager.openConfirmation(p, session.menu, session.slot, op, finalPrice, couponName, finalDiscount);
+                }
             }
         }.runTask(AutoPix.getInstance());
     }

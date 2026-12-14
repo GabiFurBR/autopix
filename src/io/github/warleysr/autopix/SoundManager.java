@@ -49,6 +49,7 @@ public final class SoundManager {
 
     public static void loadSounds(AutoPix plugin) {
         CONFIGURED_SOUNDS.clear();
+        LAST_UI_SOUND_MS.clear();
         if (plugin == null) return;
 
         FileConfiguration cfg = plugin.getConfig();
@@ -92,13 +93,16 @@ public final class SoundManager {
         }
 
         if (isUiSound(soundKey)) {
-            long now = System.currentTimeMillis();
-            String rateKey = player.getName().toLowerCase(Locale.ROOT) + ":" + soundKey;
-            Long previous = LAST_UI_SOUND_MS.get(rateKey);
-            if (previous != null && (now - previous) < 150L) {
-                return;
+            String playerName = player.getName();
+            if (playerName != null) {
+                long now = System.currentTimeMillis();
+                String rateKey = playerName.toLowerCase(Locale.ROOT) + ":" + soundKey;
+                Long previous = LAST_UI_SOUND_MS.get(rateKey);
+                if (previous != null && (now - previous) < 150L) {
+                    return;
+                }
+                LAST_UI_SOUND_MS.put(rateKey, now);
             }
-            LAST_UI_SOUND_MS.put(rateKey, now);
         }
 
         if (Bukkit.isPrimaryThread()) {
@@ -136,11 +140,14 @@ public final class SoundManager {
         Sound lower = SOUND_LOOKUP.get(normalized.toLowerCase(Locale.ROOT));
         if (lower != null) return lower;
 
-        String dotForm = normalized.toLowerCase(Locale.ROOT).replace('_', '.');
-        NamespacedKey key = NamespacedKey.fromString(dotForm);
-        if (key != null) {
-            Sound byKey = Registry.SOUNDS.get(key);
-            if (byKey != null) return byKey;
+        try {
+            String dotForm = normalized.toLowerCase(Locale.ROOT).replace('_', '.');
+            NamespacedKey key = NamespacedKey.fromString(dotForm);
+            if (key != null) {
+                Sound byKey = Registry.SOUNDS.get(key);
+                if (byKey != null) return byKey;
+            }
+        } catch (Throwable ignored) {
         }
         return null;
     }

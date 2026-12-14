@@ -2,13 +2,17 @@ package io.github.warleysr.autopix.mercadopago;
 
 import java.io.BufferedReader;
 import java.io.DataOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.net.HttpURLConnection;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Map;
 import java.util.UUID;
 
 import org.bukkit.entity.Player;
@@ -16,13 +20,19 @@ import org.json.simple.JSONObject;
 import org.json.simple.parser.JSONParser;
 
 import io.github.warleysr.autopix.AutoPix;
+import io.github.warleysr.autopix.OrderManager;
 import io.github.warleysr.autopix.domain.OrderProduct;
 import io.github.warleysr.autopix.domain.PaymentInfo;
 import io.github.warleysr.autopix.domain.PixData;
 
 public class MercadoPagoAPI {
 
-    private static final String API_URL = "https://api.mercadopago.com/v1/payments";
+    private static final String DEFAULT_API_URL = "https://api.mercadopago.com/v1/payments";
+    private static final String PLACEHOLDER_TOKEN = "SEU TOKEN DO MERCADO PAGO";
+    private static final int MAX_HTTP_ATTEMPTS = 3;
+    private static final long[] RETRY_BACKOFF_MS = {400L, 1000L};
+
+    private static volatile String apiBaseUrl = DEFAULT_API_URL;
 
     @FunctionalInterface
     public interface PaymentLookupProvider {
@@ -35,8 +45,32 @@ public class MercadoPagoAPI {
                               String externalReference, String idempotencyKey) throws Exception;
     }
 
+    @FunctionalInterface
+    public interface CancellationProvider {
+        boolean cancelPayment(AutoPix ap, String paymentId) throws Exception;
+    }
+
+    public static final class HttpResult {
+        private final int statusCode;
+        private final String body;
+
+        public HttpResult(int statusCode, String body) {
+            this.statusCode = statusCode;
+            this.body = body != null ? body : "";
+        }
+
+        public int getStatusCode() {
+            return statusCode;
+        }
+
+        public String getBody() {
+            return body;
+        }
+    }
+
     private static volatile PaymentLookupProvider lookupOverride;
     private static volatile PaymentCreationProvider creationOverride;
+    private static volatile CancellationProvider cancellationOverride;
 
     public static void setPaymentLookupOverride(PaymentLookupProvider provider) {
         lookupOverride = provider;
@@ -46,9 +80,118 @@ public class MercadoPagoAPI {
         creationOverride = provider;
     }
 
+    public static void setPaymentCancellationOverride(CancellationProvider provider) {
+        cancellationOverride = provider;
+    }
+
+    public static boolean hasCancellationOverride() {
+        return cancellationOverride != null;
+    }
+
+    public static void setApiBaseUrlForTesting(String baseUrl) {
+        apiBaseUrl = (baseUrl != null && !baseUrl.trim().isEmpty()) ? baseUrl.trim() : DEFAULT_API_URL;
+    }
+
+    public static String getApiBaseUrl() {
+        return apiBaseUrl;
+    }
+
     public static void clearTestOverrides() {
         lookupOverride = null;
         creationOverride = null;
+        cancellationOverride = null;
+        apiBaseUrl = DEFAULT_API_URL;
+    }
+
+    public static boolean isValidToken(String token) {
+        if (token == null) return false;
+        String trimmed = token.trim();
+        return !trimmed.isEmpty() && !PLACEHOLDER_TOKEN.equalsIgnoreCase(trimmed);
+    }
+
+    public static String resolveValidToken(AutoPix ap) {
+        String raw = (ap != null && ap.getConfig() != null) ? ap.getConfig().getString("token-mp", "") : "";
+        if (!isValidToken(raw)) {
+            if (ap != null && ap.getLogger() != null) {
+                ap.getLogger().warning("Token do Mercado Pago ausente ou nao configurado (token-mp).");
+            }
+            return null;
+        }
+        return raw.trim();
+    }
+
+    private static String encodePathSegment(String segment) {
+        return URLEncoder.encode(segment.trim(), StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static boolean isRetryableStatusCode(int statusCode) {
+        return statusCode == 429 || statusCode == 500 || statusCode == 502
+                || statusCode == 503 || statusCode == 504;
+    }
+
+    public static HttpResult executeGetWithRetry(String url, String token, int connectTimeoutMs, int readTimeoutMs)
+            throws IOException {
+        return executeHttpWithRetry("GET", url, token, null, Collections.emptyMap(), connectTimeoutMs, readTimeoutMs);
+    }
+
+    public static HttpResult executeHttpWithRetry(String method, String url, String token, String jsonBody,
+                                                  Map<String, String> extraHeaders,
+                                                  int connectTimeoutMs, int readTimeoutMs) throws IOException {
+        IOException lastIo = null;
+        for (int attempt = 1; attempt <= MAX_HTTP_ATTEMPTS; attempt++) {
+            HttpURLConnection connection = null;
+            try {
+                connection = (HttpURLConnection) URI.create(url).toURL().openConnection();
+                connection.setRequestMethod(method);
+                connection.setConnectTimeout(connectTimeoutMs);
+                connection.setReadTimeout(readTimeoutMs);
+                connection.setRequestProperty("Accept", "application/json");
+                connection.setRequestProperty("Authorization", "Bearer " + token);
+                if (extraHeaders != null) {
+                    for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
+                        if (entry.getKey() != null && entry.getValue() != null) {
+                            connection.setRequestProperty(entry.getKey(), entry.getValue());
+                        }
+                    }
+                }
+                if (jsonBody != null) {
+                    connection.setDoOutput(true);
+                    connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                    try (DataOutputStream outputStream = new DataOutputStream(connection.getOutputStream())) {
+                        outputStream.write(jsonBody.getBytes(StandardCharsets.UTF_8));
+                        outputStream.flush();
+                    }
+                }
+
+                int statusCode = connection.getResponseCode();
+                String responseBody = readBody(connection, statusCode);
+                if (isRetryableStatusCode(statusCode) && attempt < MAX_HTTP_ATTEMPTS) {
+                    sleepBackoff(attempt);
+                    continue;
+                }
+                return new HttpResult(statusCode, responseBody);
+            } catch (IOException ex) {
+                lastIo = ex;
+                if (attempt >= MAX_HTTP_ATTEMPTS || Thread.currentThread().isInterrupted()) {
+                    throw ex;
+                }
+                sleepBackoff(attempt);
+            } finally {
+                if (connection != null) {
+                    connection.disconnect();
+                }
+            }
+        }
+        throw lastIo != null ? lastIo : new IOException("Falha HTTP apos tentativas esgotadas.");
+    }
+
+    private static void sleepBackoff(int attempt) {
+        if (attempt <= 0 || attempt > RETRY_BACKOFF_MS.length) return;
+        try {
+            Thread.sleep(RETRY_BACKOFF_MS[attempt - 1]);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -139,40 +282,36 @@ public class MercadoPagoAPI {
         }
 
         if (ap == null) return null;
+        String token = resolveValidToken(ap);
+        if (token == null) return null;
+
         String notificationUrl = ap.getConfig().getString("automatico.notificacoes", null);
         String jsonBody = buildCreatePaymentJson(playerName, productName, normalizedPrice, externalReference, notificationUrl);
+        String safeIdempotencyKey = idempotencyKey != null && !idempotencyKey.trim().isEmpty()
+                ? idempotencyKey.trim() : UUID.randomUUID().toString();
 
-        HttpURLConnection connection = (HttpURLConnection) URI.create(API_URL).toURL().openConnection();
         try {
-            connection.setRequestMethod("POST");
-            connection.setConnectTimeout(8000);
-            connection.setReadTimeout(10000);
-            connection.setDoOutput(true);
-            connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            connection.setRequestProperty("Accept", "application/json");
-            connection.setRequestProperty("Authorization", "Bearer " + ap.getConfig().getString("token-mp", "").trim());
-            String safeIdempotencyKey = idempotencyKey != null && !idempotencyKey.trim().isEmpty()
-                    ? idempotencyKey.trim() : UUID.randomUUID().toString();
-            connection.setRequestProperty("X-Idempotency-Key", safeIdempotencyKey);
+            HttpResult result = executeHttpWithRetry(
+                    "POST",
+                    apiBaseUrl,
+                    token,
+                    jsonBody,
+                    Collections.singletonMap("X-Idempotency-Key", safeIdempotencyKey),
+                    8000,
+                    10000);
 
-            try (DataOutputStream outputStream = new DataOutputStream(connection.getOutputStream())) {
-                outputStream.write(jsonBody.getBytes(StandardCharsets.UTF_8));
-                outputStream.flush();
-            }
-
-            int statusCode = connection.getResponseCode();
-            String responseBody = readBody(connection, statusCode);
-
-            if (statusCode != 201) {
-                String apiError = extractSafeErrorSummary(responseBody);
+            if (result.getStatusCode() != 201) {
+                String apiError = extractSafeErrorSummary(result.getBody());
                 ap.getLogger().warning("Falha ao criar cobranca PIX no Mercado Pago (HTTP "
-                        + statusCode + "): " + apiError);
+                        + result.getStatusCode() + "): " + OrderManager.redactSensitive(apiError));
                 return null;
             }
 
-            return parseCreatedPixData(responseBody);
-        } finally {
-            connection.disconnect();
+            return parseCreatedPixData(result.getBody());
+        } catch (Exception ex) {
+            ap.getLogger().warning("Erro de comunicacao ao criar cobranca PIX no Mercado Pago: "
+                    + OrderManager.redactSensitive(ex.getMessage()));
+            return null;
         }
     }
 
@@ -204,37 +343,35 @@ public class MercadoPagoAPI {
                 return override.getPayment(ap, id.trim());
             } catch (Exception ex) {
                 if (ap != null) {
-                    ap.getLogger().warning("Erro ao consultar pagamento #" + id + " no provedor: " + ex.getMessage());
+                    ap.getLogger().warning("Erro ao consultar pagamento #" + id + " no provedor: "
+                            + OrderManager.redactSensitive(ex.getMessage()));
                 }
                 return null;
             }
         }
 
         if (ap == null) return null;
-        HttpURLConnection connection = null;
+        String token = resolveValidToken(ap);
+        if (token == null) return null;
+
         try {
             int intervalMs = Math.max(2000, ap.getConfig().getInt("automatico.intervalo", 10) * 1000 - 500);
             int timeoutMs = Math.min(8000, intervalMs);
+            String url = apiBaseUrl + "/" + encodePathSegment(id);
 
-            connection = (HttpURLConnection) URI.create(API_URL + "/" + id.trim()).toURL().openConnection();
-            connection.setConnectTimeout(timeoutMs);
-            connection.setReadTimeout(timeoutMs);
-            connection.setRequestMethod("GET");
-            connection.setRequestProperty("Accept", "application/json");
-            connection.setRequestProperty("Authorization", "Bearer " + ap.getConfig().getString("token-mp", "").trim());
-
-            int statusCode = connection.getResponseCode();
-            if (statusCode != 200) {
+            HttpResult result = executeGetWithRetry(url, token, timeoutMs, timeoutMs);
+            if (result.getStatusCode() != 200) {
+                if (result.getStatusCode() != 404) {
+                    ap.getLogger().warning("Falha ao consultar pagamento #" + id.trim() + " no Mercado Pago (HTTP "
+                            + result.getStatusCode() + "): "
+                            + OrderManager.redactSensitive(extractSafeErrorSummary(result.getBody())));
+                }
                 return null;
             }
-            String responseBody = readBody(connection, statusCode);
-            return parsePaymentInfo(id.trim(), responseBody);
+            return parsePaymentInfo(id.trim(), result.getBody());
         } catch (Exception e) {
-            ap.getLogger().warning("Erro ao consultar pagamento #" + id + " no Mercado Pago: " + e.getMessage());
-        } finally {
-            if (connection != null) {
-                connection.disconnect();
-            }
+            ap.getLogger().warning("Erro ao consultar pagamento #" + id + " no Mercado Pago: "
+                    + OrderManager.redactSensitive(e.getMessage()));
         }
         return null;
     }
@@ -304,35 +441,40 @@ public class MercadoPagoAPI {
 
     public static boolean cancelPayment(AutoPix ap, String paymentId) throws Exception {
         if (paymentId == null || paymentId.trim().isEmpty()) return false;
+
+        CancellationProvider override = cancellationOverride;
+        if (override != null) {
+            return override.cancelPayment(ap, paymentId.trim());
+        }
+
         if (ap == null) return false;
+        String token = resolveValidToken(ap);
+        if (token == null) return false;
 
         String jsonBody = "{\"status\":\"cancelled\"}";
-        HttpURLConnection connection = (HttpURLConnection) URI.create(API_URL + "/" + paymentId.trim()).toURL().openConnection();
+        String url = apiBaseUrl + "/" + encodePathSegment(paymentId);
+
         try {
-            connection.setRequestMethod("PUT");
-            connection.setConnectTimeout(8000);
-            connection.setReadTimeout(10000);
-            connection.setDoOutput(true);
-            connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            connection.setRequestProperty("Accept", "application/json");
-            connection.setRequestProperty("Authorization", "Bearer " + ap.getConfig().getString("token-mp", "").trim());
-
-            try (DataOutputStream outputStream = new DataOutputStream(connection.getOutputStream())) {
-                outputStream.write(jsonBody.getBytes(StandardCharsets.UTF_8));
-                outputStream.flush();
-            }
-
-            int statusCode = connection.getResponseCode();
-            String responseBody = readBody(connection, statusCode);
-            boolean success = statusCode == 200;
+            HttpResult result = executeHttpWithRetry(
+                    "PUT",
+                    url,
+                    token,
+                    jsonBody,
+                    Collections.emptyMap(),
+                    8000,
+                    10000);
+            boolean success = result.getStatusCode() == 200;
 
             if (!success) {
                 ap.getLogger().warning("Nao foi possivel cancelar o pagamento #" + paymentId
-                        + " no Mercado Pago (HTTP " + statusCode + "): " + extractSafeErrorSummary(responseBody));
+                        + " no Mercado Pago (HTTP " + result.getStatusCode() + "): "
+                        + OrderManager.redactSensitive(extractSafeErrorSummary(result.getBody())));
             }
             return success;
-        } finally {
-            connection.disconnect();
+        } catch (Exception ex) {
+            ap.getLogger().warning("Erro ao cancelar pagamento #" + paymentId + " no Mercado Pago: "
+                    + OrderManager.redactSensitive(ex.getMessage()));
+            return false;
         }
     }
 

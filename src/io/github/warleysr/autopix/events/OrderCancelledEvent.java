@@ -39,6 +39,7 @@ public class OrderCancelledEvent extends Event {
     }
 
     public Player getPlayer() {
+        if (Bukkit.getServer() == null) return null;
         if (playerUuid != null) {
             Player p = Bukkit.getPlayer(playerUuid);
             if (p != null) return p;

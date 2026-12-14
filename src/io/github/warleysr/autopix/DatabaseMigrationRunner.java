@@ -23,7 +23,7 @@ import java.util.logging.Logger;
 public final class DatabaseMigrationRunner {
 
     public static final int LATEST_SCHEMA_VERSION = 6;
-    private static final Logger FALLBACK_LOGGER = Logger.getLogger("AutoPix-Migrations");
+    private static final Logger FALLBACK_LOGGER = Logger.getLogger("BetterAutoPix-Migrations");
     private static final Object MIGRATION_LOCK = new Object();
 
     private DatabaseMigrationRunner() {
@@ -533,10 +533,20 @@ public final class DatabaseMigrationRunner {
         createIndexIfMissing(conn, "autopix_subscription_invoices", "idx_autopix_invoices_sub_cycle", "subscription_id, cycle_number", true);
     }
 
+    private static String resolveSchema(Connection conn) {
+        try {
+            String schema = conn.getSchema();
+            return (schema != null && !schema.trim().isEmpty()) ? schema : null;
+        } catch (SQLException | AbstractMethodError ignored) {
+            return null;
+        }
+    }
+
     public static boolean tableExists(Connection conn, String tableName) throws SQLException {
         DatabaseMetaData meta = conn.getMetaData();
+        String schema = resolveSchema(conn);
         for (String candidate : new String[]{tableName, tableName.toLowerCase(Locale.ROOT), tableName.toUpperCase(Locale.ROOT)}) {
-            try (ResultSet rs = meta.getTables(conn.getCatalog(), null, candidate, new String[]{"TABLE"})) {
+            try (ResultSet rs = meta.getTables(conn.getCatalog(), schema, candidate, new String[]{"TABLE"})) {
                 while (rs.next()) {
                     String found = rs.getString("TABLE_NAME");
                     if (found != null && found.equalsIgnoreCase(tableName)) {
@@ -550,8 +560,9 @@ public final class DatabaseMigrationRunner {
 
     public static boolean columnExists(Connection conn, String tableName, String columnName) throws SQLException {
         DatabaseMetaData meta = conn.getMetaData();
+        String schema = resolveSchema(conn);
         for (String tableCandidate : new String[]{tableName, tableName.toLowerCase(Locale.ROOT), tableName.toUpperCase(Locale.ROOT)}) {
-            try (ResultSet rs = meta.getColumns(conn.getCatalog(), null, tableCandidate, null)) {
+            try (ResultSet rs = meta.getColumns(conn.getCatalog(), schema, tableCandidate, null)) {
                 while (rs.next()) {
                     String col = rs.getString("COLUMN_NAME");
                     if (col != null && col.equalsIgnoreCase(columnName)) {
@@ -565,9 +576,10 @@ public final class DatabaseMigrationRunner {
 
     public static boolean isPrimaryKeyColumn(Connection conn, String tableName, String columnName) throws SQLException {
         DatabaseMetaData meta = conn.getMetaData();
+        String schema = resolveSchema(conn);
         List<String> pkCols = new ArrayList<>();
         for (String tableCandidate : new String[]{tableName, tableName.toLowerCase(Locale.ROOT), tableName.toUpperCase(Locale.ROOT)}) {
-            try (ResultSet rs = meta.getPrimaryKeys(conn.getCatalog(), null, tableCandidate)) {
+            try (ResultSet rs = meta.getPrimaryKeys(conn.getCatalog(), schema, tableCandidate)) {
                 while (rs.next()) {
                     String col = rs.getString("COLUMN_NAME");
                     if (col != null) {
@@ -582,8 +594,9 @@ public final class DatabaseMigrationRunner {
 
     public static boolean indexExists(Connection conn, String tableName, String indexName) throws SQLException {
         DatabaseMetaData meta = conn.getMetaData();
+        String schema = resolveSchema(conn);
         for (String tableCandidate : new String[]{tableName, tableName.toLowerCase(Locale.ROOT), tableName.toUpperCase(Locale.ROOT)}) {
-            try (ResultSet rs = meta.getIndexInfo(conn.getCatalog(), null, tableCandidate, false, false)) {
+            try (ResultSet rs = meta.getIndexInfo(conn.getCatalog(), schema, tableCandidate, false, false)) {
                 while (rs.next()) {
                     String idx = rs.getString("INDEX_NAME");
                     if (idx != null && idx.equalsIgnoreCase(indexName)) {

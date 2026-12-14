@@ -883,6 +883,12 @@ class AutoPixAuditTest {
     @Test
     void testCustomDonationValidationAndCheckoutIdempotency() throws Exception {
         enableProviderHooks();
+        CatalogManager.CatalogSnapshot prevSnapshot = CatalogManager.getSnapshot();
+        CatalogManager.setSnapshotForTesting(new CatalogManager.CatalogSnapshot(
+                prevSnapshot.getVersion(),
+                prevSnapshot.getCategories(),
+                prevSnapshot.getProducts(),
+                new CustomDonationConfig(true, new BigDecimal("1.00"), new BigDecimal("1000.00"), true, null)));
         CustomDonationConfig donationCfg = CatalogManager.getCustomDonationConfig();
         assertNotNull(donationCfg);
         assertTrue(donationCfg.isEnabled());

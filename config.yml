@@ -13,6 +13,14 @@ automatico:
   intervalo: 10
   # Opcional: URL HTTPS para webhook de notificacao do Mercado Pago (deixe vazio se nao utilizar)
   notificacoes: ''
+  # Receptor HTTP local opcional para webhooks do Mercado Pago (use atras de Nginx / Cloudflare Tunnel com HTTPS)
+  # Nunca exponha diretamente sem TLS e preencha 'secret' com a assinatura do painel do Mercado Pago.
+  webhook:
+    ativado: false
+    bind: '127.0.0.1'
+    porta: 8090
+    path: '/autopix/webhook/mercadopago'
+    secret: ''
 
 # Banco de dados: postgresql (Neon), mysql ou sqlite.
 # Para Neon, use o HOST com "-pooler" fornecido pelo botao Connect.
@@ -183,7 +191,7 @@ top-doadores: 5
 
 info:
   titulo: '&aInfo PIX'
-  autor: '&bAutoPix'
+  autor: '&bBetterAutoPix'
   paginas:
     1:
     - ' &2&nPagamentos por PIX&r'
